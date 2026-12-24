@@ -4,23 +4,16 @@ Proyecto de hardware y firmware para modificar un pedal looper de guitarra agreg
 
 El firmware conserva los dos modos en el mismo sketch:
 
-- **Modo pedalera:** arranca por defecto y controla las salidas de los CD4066 que simulan las pulsaciones del looper, con sincronización a metrónomo y 40 bancos de configuraciones guardadas en EEPROM.
-- **Modo MIDI:** convierte los 8 botones en 8 comandos MIDI configurables por plantilla, para usar la pedalera como controlador desde una laptop mediante Hairless MIDI.
+- **Modo MIDI:** es el modo inicial al encender; convierte los 8 botones en 8 comandos MIDI configurables por plantilla, para usar la pedalera como controlador desde una laptop mediante Hairless MIDI.
+- **Modo pedalera:** controla las salidas de los CD4066 que simulan las pulsaciones del looper, con sincronización a metrónomo y 40 bancos de configuraciones guardadas en EEPROM.
 
 ## Modos de uso
 
-### Modo pedalera
-
-- Es el modo inicial al encender.
-- El display TM1637 muestra el estado (`TR00`, mensajes de función, etc.).
-- **Menú de configuración de pedalera:** mantener pulsados **SW1 + SW2** durante 1.5 s.
-- **Entrar a modo MIDI:** mantener pulsados **SW5 + SW6** durante 1.5 s.
-
 ### Modo MIDI
 
-- **Entrar:** desde modo pedalera, mantener **SW5 + SW6** durante 1.5 s.
-- **Salir:** en modo MIDI, mantener **SW5 + SW6** durante 1.5 s y soltar ambos botones. Se vuelve al modo pedalera mostrando `TRxx`.
-- Mientras se mantiene la pareja SW5 + SW6 para entrar o salir, no se envían mensajes MIDI de esos dos botones.
+- **Es el modo inicial al encender.** El display TM1637 muestra `CX01`…`CX08` según la plantilla/canal activa.
+- **Pasar a modo pedalera:** mantener **SW5 + SW6** durante 1.5 s y soltar ambos botones. Se muestra `TRxx`.
+- Mientras se mantiene la pareja SW5 + SW6 para cambiar de modo, no se envían mensajes MIDI de esos dos botones.
 - **Menú MIDI:** mantener pulsado **ALT** durante 1.5 s.
 - **Cambiar de plantilla / canal:** pulsar **ALT** y luego **SW1…SW8** para seleccionar la plantilla 1…8 (`CX01`…`CX08`).
 - Cada plantilla tiene 8 botones configurables como:
@@ -29,6 +22,12 @@ El firmware conserva los dos modos en el mismo sketch:
   - `Toggle CC` (alterna CC 127 / CC 0 en cada pulsación)
 
 Actualmente hay **8 plantillas × 8 botones = 64 comandos MIDI**. La plantilla seleccionada coincide con el canal MIDI (`1…8`).
+
+### Modo pedalera
+
+- El display TM1637 muestra el estado (`TR00`, mensajes de función, etc.).
+- **Volver a modo MIDI:** mantener pulsados **SW5 + SW6** durante 1.5 s y soltar ambos botones. Se muestra `CX01`…`CX08`.
+- **Menú de configuración de pedalera:** mantener pulsados **SW1 + SW2** durante 1.5 s.
 
 ## Mapa de pines
 

@@ -34,7 +34,7 @@ const uint16_t EEPROM_OLD_COMMANDS_START = 685;
 
 //*****************************************midi configs**************************************************
 MIDI_CREATE_DEFAULT_INSTANCE();
-byte midi_active = false;
+byte midi_active = true; // arranca en modo MIDI; SW5+SW6 1.5 s cambia a pedalera
 byte midichannel = 1;
 byte midichannelchanged = false;
 // Se cargan desde EEPROM en setup() despues de eepromInit()/loadMidiConfig().
@@ -403,13 +403,25 @@ void setup() {
   pinMode(button1Pin, INPUT);         // set buttonPin as input
   pinMode(2, OUTPUT);                 
   pinMode(12, OUTPUT);                 
-  pinMode(14, OUTPUT);
-  pinMode(15, OUTPUT);
-  pinMode(16, OUTPUT);
+  pinMode(sw1ctrl, OUTPUT);
+  pinMode(sw2ctrl, OUTPUT);
+  pinMode(sw3ctrl, OUTPUT);
+  pinMode(sw4ctrl, OUTPUT);
+  pinMode(sw5ctrl, OUTPUT);
+  digitalWrite(sw1ctrl, LOW);
+  digitalWrite(sw2ctrl, LOW);
+  digitalWrite(sw3ctrl, LOW);
+  digitalWrite(sw4ctrl, LOW);
+  digitalWrite(sw5ctrl, LOW);
   
 //  Serial.println("Press button");
   Display.setBrightness(5);
-    inicio ();
+  if (midi_active == true) {
+    prepararEntradaMidi();
+    midichanneldisplay();   // arranque: CX01 (modo MIDI)
+  } else {
+    inicio();               // arranque: TRxx (modo pedalera)
+  }
 }
 
 void inicio(){
