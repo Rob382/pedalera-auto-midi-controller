@@ -403,6 +403,7 @@ void setup() {
   pinMode(button1Pin, INPUT);         // set buttonPin as input
   pinMode(2, OUTPUT);                 
   pinMode(12, OUTPUT);                 
+  pinMode(13, OUTPUT);                 
   pinMode(sw1ctrl, OUTPUT);
   pinMode(sw2ctrl, OUTPUT);
   pinMode(sw3ctrl, OUTPUT);
@@ -437,39 +438,41 @@ void inicio(){
 void loop() {
 
   if (midi_active == false){
-  currentMillis = millis();    // store the current time
-  if (msgsent == true && currentMillis - lastmsgsent >= 1500){//mantiene mensajes por 2 segundos en pantalla
-    inicio();
-    msgsent = false;
+  if (!gestionarCambioAMidi()) {
+    currentMillis = millis();    // store the current time
+    if (msgsent == true && currentMillis - lastmsgsent >= 1500){//mantiene mensajes por 2 segundos en pantalla
+      inicio();
+      msgsent = false;
+    }
+    buttonPin = 4;
+    button1Pin = 3;
+    first_read();
+    readButtonState();           // read the button state
+    firstpair();
+    releasefunction();
+    complemento();
+    buttonPin = 7;
+    button1Pin = 8;
+    first_read();
+    readButtonState();
+    secondpair();
+    releasefunction();
+    complemento();
+    buttonPin = 11;
+    button1Pin = 17;
+    first_read();
+    readButtonState();
+    thirdpair();
+    releasefunction();
+    complemento();
+    buttonPin = 18;
+    button1Pin = 19;
+    first_read();     
+    readButtonState();
+    fourthpair();
+    releasefunction();
+    complemento();  
   }
-  buttonPin = 4;
-  button1Pin = 3;
-  first_read();
-  readButtonState();           // read the button state
-  firstpair();
-  releasefunction();
-  complemento();
-  buttonPin = 7;
-  button1Pin = 8;
-  first_read();
-  readButtonState();
-  secondpair();
-  releasefunction();
-  complemento();
-  buttonPin = 11;
-  button1Pin = 17;
-  first_read();
-  readButtonState();
-  thirdpair();
-  releasefunction();
-  complemento();
-  buttonPin = 18;
-  button1Pin = 19;
-  first_read();     
-  readButtonState();
-  fourthpair();
-  releasefunction();
-  complemento();  
   }
 
   if (midi_active == true){

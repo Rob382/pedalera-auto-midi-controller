@@ -12,7 +12,7 @@ El firmware conserva los dos modos en el mismo sketch:
 ### Modo MIDI
 
 - **Es el modo inicial al encender.** El display TM1637 muestra `CX01`…`CX08` según la plantilla/canal activa.
-- **Pasar a modo pedalera:** mantener **SW5 + SW6** durante 1.5 s y soltar ambos botones. Se muestra `TRxx`.
+- **Pasar a modo pedalera:** mantener **SW5 + SW6** durante 1.5 s. Al cumplirse ese tiempo, los LEDs de **D2** y **D13** parpadean juntos de forma indefinida hasta que se sueltan ambos botones; recién entonces se cambia de modo y se muestra `TRxx`.
 - Mientras se mantiene la pareja SW5 + SW6 para cambiar de modo, no se envían mensajes MIDI de esos dos botones.
 - **Menú MIDI:** mantener pulsado **ALT** durante 1.5 s.
 - **Cambiar de plantilla / canal:** pulsar **ALT** y luego **SW1…SW8** para seleccionar la plantilla 1…8 (`CX01`…`CX08`).
@@ -26,7 +26,7 @@ Actualmente hay **8 plantillas × 8 botones = 64 comandos MIDI**. La plantilla s
 ### Modo pedalera
 
 - El display TM1637 muestra el estado (`TR00`, mensajes de función, etc.).
-- **Volver a modo MIDI:** mantener pulsados **SW5 + SW6** durante 1.5 s y soltar ambos botones. Se muestra `CX01`…`CX08`.
+- **Volver a modo MIDI:** mantener pulsados **SW5 + SW6** durante 1.5 s. Los LEDs de **D2** y **D13** parpadean juntos hasta que se sueltan ambos botones; recién entonces se muestra `MIDI` y luego `CX01`…`CX08`.
 - **Menú de configuración de pedalera:** mantener pulsados **SW1 + SW2** durante 1.5 s.
 
 ## Mapa de pines

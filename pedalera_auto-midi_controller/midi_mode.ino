@@ -8,10 +8,49 @@ static const uint8_t MIDI_EXIT_SW5_PIN = 8;   // SW5
 static const uint8_t MIDI_EXIT_SW6_PIN = 7;   // SW6
 static const uint32_t MIDI_EXIT_HOLD_MS = 1500;
 
+// LEDs que parpadean juntos cuando ya se cumplio el tiempo del combo:
+// LED externo en D2 y LED integrado del Nano en D13.
+static const uint8_t MODE_LED_A_PIN = 2;
+static const uint8_t MODE_LED_B_PIN = 13;
+static const uint32_t MODE_LED_BLINK_MS = 250;
+
 static bool midiExitArmed = false;
 static bool midiExitPairDown = false;
 static bool midiExitPending = false;
 static uint32_t midiExitPairStart = 0;
+
+static bool cambioAMidiPendiente = false;
+static bool modeBlinkActive = false;
+static bool modeBlinkOn = false;
+static uint32_t modeBlinkLast = 0;
+
+void detenerParpadeoCambioModo() {
+  modeBlinkActive = false;
+  modeBlinkOn = false;
+  digitalWrite(MODE_LED_A_PIN, LOW);
+  digitalWrite(MODE_LED_B_PIN, LOW);
+}
+
+void iniciarParpadeoCambioModo() {
+  modeBlinkActive = true;
+  modeBlinkOn = true;
+  modeBlinkLast = millis();
+  digitalWrite(MODE_LED_A_PIN, HIGH);
+  digitalWrite(MODE_LED_B_PIN, HIGH);
+}
+
+void actualizarParpadeoCambioModo() {
+  if (!modeBlinkActive) {
+    return;
+  }
+  uint32_t ahora = millis();
+  if (ahora - modeBlinkLast >= MODE_LED_BLINK_MS) {
+    modeBlinkLast = ahora;
+    modeBlinkOn = !modeBlinkOn;
+    digitalWrite(MODE_LED_A_PIN, modeBlinkOn ? HIGH : LOW);
+    digitalWrite(MODE_LED_B_PIN, modeBlinkOn ? HIGH : LOW);
+  }
+}
 
 // Se llama justo al activar midi_active desde la pedalera.
 // La pareja SW5+SW6 todavia esta pulsada en ese momento, asi que se espera
@@ -21,6 +60,44 @@ void prepararEntradaMidi() {
   midiExitPairDown = false;
   midiExitPending = false;
   midiExitPairStart = 0;
+  detenerParpadeoCambioModo();
+}
+
+// Pedalera -> MIDI: al cumplirse 1.5 s con SW5+SW6 se avisa con los dos LEDs
+// parpadeando hasta que se suelten ambos botones; recien ahi se cambia de modo.
+void iniciarCambioAMidi() {
+  cambioAMidiPendiente = true;
+  iniciarParpadeoCambioModo();
+}
+
+bool gestionarCambioAMidi() {
+  if (!cambioAMidiPendiente) {
+    return false;
+  }
+  bool sw5Down = (digitalRead(MIDI_EXIT_SW5_PIN) == HIGH);
+  bool sw6Down = (digitalRead(MIDI_EXIT_SW6_PIN) == HIGH);
+  if (sw5Down || sw6Down) {
+    actualizarParpadeoCambioModo();
+    return true; // mantener pulsado: seguir parpadeando
+  }
+  cambioAMidiPendiente = false;
+  detenerParpadeoCambioModo();
+  entrarModoMidi();
+  return true;
+}
+
+void entrarModoMidi() {
+  midi_active = true;
+  prepararEntradaMidi();
+  alt = false;
+  digitalWrite(2, LOW);
+  Display.clear();
+  Display.setSegments(letter_M, 1, 0);
+  Display.setSegments(letter_M, 1, 1);
+  Display.setSegments(letter_I, 1, 2);
+  Display.setSegments(letter_D, 1, 3);
+  delay(750);
+  midichanneldisplay();
 }
 
 // Devuelve true si el loop debe saltarse el procesamiento MIDI en esta vuelta
@@ -46,6 +123,10 @@ bool gestionarSalidaMidi() {
     }
     if (!midiExitPending && (millis() - midiExitPairStart >= MIDI_EXIT_HOLD_MS)) {
       midiExitPending = true;
+      iniciarParpadeoCambioModo();
+    }
+    if (midiExitPending) {
+      actualizarParpadeoCambioModo();
     }
     return true; // no enviar MIDI mientras se mantiene la pareja
   }
@@ -60,7 +141,10 @@ bool gestionarSalidaMidi() {
       // Se mantuvo el tiempo necesario y ya se soltaron ambos.
       midiExitPairDown = false;
       midiExitPending = false;
+      detenerParpadeoCambioModo();
       salirModoMidi();
+    } else {
+      actualizarParpadeoCambioModo();
     }
     return true; // esperar a que se suelten ambos antes de volver a pedalera
   }
