@@ -81,6 +81,7 @@ if (longpressboth1 == true) {
 /////////2nd pair/////////
   if (longpressboth2 == true) {
     midi_active = true;
+    prepararEntradaMidi();
 //    Serial.println("activando midi");
     Display.setSegments(letter_M, 1, 0);
     Display.setSegments(letter_M, 1, 1);

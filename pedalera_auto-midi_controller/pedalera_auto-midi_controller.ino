@@ -7,27 +7,39 @@
 #define DIO 5
 TM1637Display Display(CLK, DIO);
 
+//*****************************************EEPROM maps***************************************************
+// Mapa v2 (actual):
+//   0..799    : 40 bancos de pedalera x 20 bytes (10 decenas + 10 unidades)
+//   800..863  : note[8][8] (64 bytes)
+//   864..927  : command[8][8] (64 bytes)
+//   928..999  : libre
+//   1000..1002: magia + version del mapa
+//   1003..1023: libre
+// Mapa v1 (anterior, solo para migrar):
+//   621..684  : note[8][8] (se solapaba con los bancos 31..37)
+//   685..748  : command[8][8] (se solapaba con los bancos 31..37)
+const uint16_t EEPROM_BANK_START = 0;
+const uint8_t EEPROM_BANK_COUNT = 40;
+const uint8_t EEPROM_BANK_SIZE = 20;
+const uint16_t EEPROM_NOTES_START = 800;
+const uint16_t EEPROM_COMMANDS_START = 864;
+const uint16_t EEPROM_LAYOUT_MAGIC1_ADDR = 1000;
+const uint16_t EEPROM_LAYOUT_MAGIC2_ADDR = 1001;
+const uint16_t EEPROM_LAYOUT_VERSION_ADDR = 1002;
+const uint8_t EEPROM_LAYOUT_MAGIC1 = 0x50; // 'P'
+const uint8_t EEPROM_LAYOUT_MAGIC2 = 0x4D; // 'M'
+const uint8_t EEPROM_LAYOUT_VERSION = 2;
+const uint16_t EEPROM_OLD_NOTES_START = 621;
+const uint16_t EEPROM_OLD_COMMANDS_START = 685;
+
 //*****************************************midi configs**************************************************
 MIDI_CREATE_DEFAULT_INSTANCE();
 byte midi_active = false;
 byte midichannel = 1;
 byte midichannelchanged = false;
-byte note[8][8]={{EEPROM.read(621), EEPROM.read(622), EEPROM.read(623), EEPROM.read(624), EEPROM.read(625), EEPROM.read(626), EEPROM.read(627), EEPROM.read(628)}
-                ,{EEPROM.read(629), EEPROM.read(630), EEPROM.read(631), EEPROM.read(632), EEPROM.read(633), EEPROM.read(634), EEPROM.read(635), EEPROM.read(636)}
-                ,{EEPROM.read(637), EEPROM.read(638), EEPROM.read(639), EEPROM.read(640), EEPROM.read(641), EEPROM.read(642), EEPROM.read(643), EEPROM.read(644)}
-                ,{EEPROM.read(645), EEPROM.read(646), EEPROM.read(647), EEPROM.read(648), EEPROM.read(649), EEPROM.read(650), EEPROM.read(651), EEPROM.read(652)}
-                ,{EEPROM.read(653), EEPROM.read(654), EEPROM.read(655), EEPROM.read(656), EEPROM.read(657), EEPROM.read(658), EEPROM.read(659), EEPROM.read(660)}
-                ,{EEPROM.read(661), EEPROM.read(662), EEPROM.read(663), EEPROM.read(664), EEPROM.read(665), EEPROM.read(666), EEPROM.read(667), EEPROM.read(668)}
-                ,{EEPROM.read(669), EEPROM.read(670), EEPROM.read(671), EEPROM.read(672), EEPROM.read(673), EEPROM.read(674), EEPROM.read(675), EEPROM.read(676)}
-                ,{EEPROM.read(677), EEPROM.read(678), EEPROM.read(679), EEPROM.read(680), EEPROM.read(681), EEPROM.read(682), EEPROM.read(683), EEPROM.read(684)}};
-byte command[8][8]={{EEPROM.read(685), EEPROM.read(686), EEPROM.read(687), EEPROM.read(688), EEPROM.read(689), EEPROM.read(690), EEPROM.read(691), EEPROM.read(692)}
-                ,{EEPROM.read(693), EEPROM.read(694), EEPROM.read(695), EEPROM.read(696), EEPROM.read(697), EEPROM.read(698), EEPROM.read(699), EEPROM.read(700)}
-                ,{EEPROM.read(701), EEPROM.read(702), EEPROM.read(703), EEPROM.read(704), EEPROM.read(705), EEPROM.read(706), EEPROM.read(707), EEPROM.read(708)}
-                ,{EEPROM.read(709), EEPROM.read(710), EEPROM.read(711), EEPROM.read(712), EEPROM.read(713), EEPROM.read(714), EEPROM.read(715), EEPROM.read(716)}
-                ,{EEPROM.read(717), EEPROM.read(718), EEPROM.read(719), EEPROM.read(720), EEPROM.read(721), EEPROM.read(722), EEPROM.read(723), EEPROM.read(724)}
-                ,{EEPROM.read(725), EEPROM.read(726), EEPROM.read(727), EEPROM.read(728), EEPROM.read(729), EEPROM.read(730), EEPROM.read(731), EEPROM.read(732)}
-                ,{EEPROM.read(733), EEPROM.read(734), EEPROM.read(735), EEPROM.read(736), EEPROM.read(737), EEPROM.read(738), EEPROM.read(739), EEPROM.read(740)}
-                ,{EEPROM.read(741), EEPROM.read(742), EEPROM.read(743), EEPROM.read(744), EEPROM.read(745), EEPROM.read(746), EEPROM.read(747), EEPROM.read(748)}};
+// Se cargan desde EEPROM en setup() despues de eepromInit()/loadMidiConfig().
+byte note[8][8];
+byte command[8][8];
 
 //*********************************************midi menu******************************************************
 byte midi_menustate = 1;
@@ -380,6 +392,8 @@ const uint8_t letter_M[] = {SEG_A | SEG_B | SEG_C | SEG_E | SEG_F,};
 //        Serial.print("resta resultado = ");
 //        Serial.println(restaresultado);
 void setup() {
+  eepromInit();       // migra el mapa v1 al mapa v2 si hace falta
+  loadMidiConfig();   // carga note[][] y command[][] desde el mapa actual
   MIDI.begin(MIDI_CHANNEL_OFF);
   Serial.begin(115200);
   
@@ -448,17 +462,20 @@ void loop() {
 
   if (midi_active == true){
     currentMillis = millis();
-    if (msgsent == true && currentMillis - lastmsgsent >= 1500){//mantiene mensajes por 2 segundos en pantalla
-    midichanneldisplay();
-    msgsent = false;}
-    readButtonALTState();
-    swaltcontrol();
-    midifunction();   
-    if (midi_menu_active == true){
-    if(midi_menustate == 4){midi_menu_4(); midi_menu_accion_4();}
-    if(midi_menustate == 3){midi_menu_3();}
-    if(midi_menustate == 2){midi_menu_2(); midi_menu_accion_2();}
-    if(midi_menustate == 1){midi_menu_1(); midi_menu_accion_1();} 
-  }
+    // SW5+SW6 mantenidos 1.5 s (y luego soltados) salen de MIDI y vuelven a pedalera.
+    if (!gestionarSalidaMidi()) {
+      if (msgsent == true && currentMillis - lastmsgsent >= 1500){//mantiene mensajes por 2 segundos en pantalla
+      midichanneldisplay();
+      msgsent = false;}
+      readButtonALTState();
+      swaltcontrol();
+      midifunction();   
+      if (midi_menu_active == true){
+      if(midi_menustate == 4){midi_menu_4(); midi_menu_accion_4();}
+      if(midi_menustate == 3){midi_menu_3();}
+      if(midi_menustate == 2){midi_menu_2(); midi_menu_accion_2();}
+      if(midi_menustate == 1){midi_menu_1(); midi_menu_accion_1();} 
+    }
+    }
   }
 }

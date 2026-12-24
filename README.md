@@ -1,18 +1,128 @@
 # Pedalera-auto-midi-controller (BETA)
-Este proyecto es el diseño (hardware y software) de una botonera como modificación a un pedal de looper para guitarra la cual automatiza secuencias de pulsaciones a una velocidad que no puede ser replicada por una persona, además se le agregó una segunda función como controlador midi
 
-El diseño está hecho para no requerir de un ordenador para ser configurado, todo se puede hacer desde los mismos botones controlando distintos menús internos.
+Proyecto de hardware y firmware para modificar un pedal looper de guitarra agregando una botonera programable (Arduino Nano) que automatiza secuencias de pulsaciones y que también funciona como controlador MIDI por USB.
 
-### Modificaciónes de hardware
-Se modificó agregando 9 botones al equipo ya existente los cuales se programan para realizar secuencias de pulsaciones combinando las diferentes funciones de fábrica.
+El firmware conserva los dos modos en el mismo sketch:
 
-El diseño añade además sincronización con metrónomo que se puede activar, desactivar y configurar desde la misma pedalera.
+- **Modo pedalera:** arranca por defecto y controla las salidas de los CD4066 que simulan las pulsaciones del looper, con sincronización a metrónomo y 40 bancos de configuraciones guardadas en EEPROM.
+- **Modo MIDI:** convierte los 8 botones en 8 comandos MIDI configurables por plantilla, para usar la pedalera como controlador desde una laptop mediante Hairless MIDI.
 
-Posee 50 bancos de memoria para los presets que son guardados en la memoria eeprom, por tanto se mantienen despúes de apagar el equípo y hasta que sean borrados manualmente o por otro programa.
+## Modos de uso
 
-### Controlador midi
-Se agregó una función secundaria como controlador midi por usb, haciendolo más versátil ya que no depende del pedal looper (al cual automatiza con el modo principal).
+### Modo pedalera
 
-Trabaja en base a 8 secciónes que con los mismos botones se puede cambiar de "plantilla" en la cual a cada pulsador se le configura un comando midi en especial, alcanzando así hasta 68 distintos comandos midi.
+- Es el modo inicial al encender.
+- El display TM1637 muestra el estado (`TR00`, mensajes de función, etc.).
+- **Menú de configuración de pedalera:** mantener pulsados **SW1 + SW2** durante 1.5 s.
+- **Entrar a modo MIDI:** mantener pulsados **SW5 + SW6** durante 1.5 s.
 
-Este controlador midi también posee 40 distintos bancos de memoria para almacenar la configuración de comandos.
+### Modo MIDI
+
+- **Entrar:** desde modo pedalera, mantener **SW5 + SW6** durante 1.5 s.
+- **Salir:** en modo MIDI, mantener **SW5 + SW6** durante 1.5 s y soltar ambos botones. Se vuelve al modo pedalera mostrando `TRxx`.
+- Mientras se mantiene la pareja SW5 + SW6 para entrar o salir, no se envían mensajes MIDI de esos dos botones.
+- **Menú MIDI:** mantener pulsado **ALT** durante 1.5 s.
+- **Cambiar de plantilla / canal:** pulsar **ALT** y luego **SW1…SW8** para seleccionar la plantilla 1…8 (`CX01`…`CX08`).
+- Cada plantilla tiene 8 botones configurables como:
+  - `NOTE` (Note On al pulsar, Note Off al soltar; velocidad 94)
+  - `CC` (CC 127 al pulsar, CC 0 al soltar)
+  - `Toggle CC` (alterna CC 127 / CC 0 en cada pulsación)
+
+Actualmente hay **8 plantillas × 8 botones = 64 comandos MIDI**. La plantilla seleccionada coincide con el canal MIDI (`1…8`).
+
+## Mapa de pines
+
+| Elemento | Pin Arduino Nano | Notas |
+|---|---|---|
+| Display TM1637 CLK | **D6** | |
+| Display TM1637 DIO | **D5** | |
+| SW1 | **D11** | Botón |
+| SW2 | **D17 / A3** | Botón |
+| SW3 | **D3** | Botón |
+| SW4 | **D19 / A5** | Botón |
+| SW5 | **D8** | Botón |
+| SW6 | **D7** | Botón |
+| SW7 | **D4** | Botón |
+| SW8 | **D18 / A4** | Botón |
+| ALT | **A6** | Entrada analógica; activo con valor `> 500` |
+| SYNC (metrónomo) | **A7** | Entrada analógica; activo con valor `>= 50` |
+| LED ALT | **D2** | Salida digital |
+| LED ALL / syncall | **D12** | Salida digital |
+| LED SYNC / clic | **D13** | LED integrado del Nano |
+| CD4066 Play/Rec (`sw1ctrl`) | **D9** | Salida digital |
+| CD4066 Stop (`sw2ctrl`) | **D10** | Salida digital |
+| CD4066 Undo (`sw3ctrl`) | **D14 / A0** | Salida digital |
+| CD4066 Prev/Abajo (`sw4ctrl`) | **D16 / A2** | Salida digital |
+| CD4066 Next/Arriba (`sw5ctrl`) | **D15 / A1** | Salida digital |
+
+Los botones se leen como `INPUT` y activos en **HIGH**, igual que en el firmware original.
+
+## EEPROM (mapa v2)
+
+La EEPROM del ATmega328P tiene 1024 bytes. El mapa actual separa los bancos de pedalera de la configuración MIDI para evitar que se sobrescriban entre sí:
+
+| Direcciones | Uso |
+|---|---|
+| `0…799` | 40 bancos de pedalera × 20 bytes (10 decenas + 10 unidades por banco) |
+| `800…863` | `note[8][8]` — valores de nota/CC de MIDI |
+| `864…927` | `command[8][8]` — tipo de comando MIDI (`0` NOTE, `1` CC, `2` Toggle CC) |
+| `928…999` | Libre |
+| `1000…1002` | Marca de mapa (`'P'`, `'M'`) y versión (`2`) |
+| `1003…1023` | Libre |
+
+### Migración automática desde el mapa anterior
+
+Al arrancar, `eepromInit()` comprueba si existe la marca del mapa v2. Si no existe, copia una sola vez la configuración MIDI desde las direcciones antiguas (`621…684` notas y `685…748` comandos) a las nuevas (`800…863` y `864…927`) y después escribe la marca y la versión.
+
+- Los bancos de pedalera no se mueven: siguen en `0…799`.
+- Antes de actualizar el firmware conviene respaldar la EEPROM del Nano.
+- Los datos que ya se hubieran corrompido en los bancos `31…37` por el solapamiento anterior no se pueden reconstruir; la migración solo garantiza que la configuración MIDI quede en una zona segura.
+- Las direcciones antiguas no se borran; dejan de usarse al quedar activo el mapa v2.
+
+## MIDI por USB con laptop
+
+El Nano no tiene USB-MIDI nativo; usa su conversor USB-serial. Por ahora el firmware trabaja con **Hairless MIDI<->Serial Bridge** a **115200 baudios**:
+
+1. Conectar el Nano por USB e instalar el driver del chip USB-serial (CH340/CH341 o FTDI según la placa).
+2. Abrir Hairless MIDI y seleccionar el puerto COM del Nano a **115200 baudios**.
+3. Activar el puerto MIDI virtual de Hairless y seleccionarlo como entrada en la DAW.
+4. En la pedalera, entrar a modo MIDI y probar los botones.
+
+> Nota: el sketch llama a `MIDI.begin()` y después a `Serial.begin(115200)`, por lo que el envío físico de MIDI sale por el UART a 115200 a través de Hairless, no a 31250 directo.
+
+## Compilar y subir
+
+Con [Arduino CLI](https://arduino.github.io/arduino-cli/):
+
+```powershell
+arduino-cli core install arduino:avr
+arduino-cli lib install "MIDI Library"
+arduino-cli lib install "TM1637"
+arduino-cli compile --fqbn arduino:avr:nano pedalera_auto-midi_controller
+arduino-cli upload -p COM3 --fqbn arduino:avr:nano pedalera_auto-midi_controller
+```
+
+Si la placa tiene bootloader antiguo, usar:
+
+```powershell
+arduino-cli upload -p COM3 --fqbn arduino:avr:nano:cpu=atmega328old pedalera_auto-midi_controller
+```
+
+También se puede abrir `pedalera_auto-midi_controller/pedalera_auto-midi_controller.ino` desde Arduino IDE o VS Code con la extensión de Arduino.
+
+Librerías necesarias:
+
+- `MIDI` (FortySevenEffects)
+- `TM1637Display` (Avishorp)
+- `EEPROM` (incluida en el core AVR)
+- `Controller.h` / `Controller.cpp` (incluidos en la carpeta del sketch)
+
+## Limitaciones y pendientes conocidos
+
+- El menú MIDI todavía permite introducir valores hasta `255`; hay que validar que nota/CC queden en `0…127` y definir valores por defecto para una EEPROM nueva.
+- La plantilla seleccionada y el canal MIDI están acoplados (`1…8`); falta decidir si se separan.
+- El bug de `syncfn()` (`lastsyncallflag == millis()`) sigue pendiente en modo pedalera.
+- La grabación sin sincronizar (SW7) solo muestra `50` y no implementa la función.
+- Las pulsaciones largas individuales y el cuarto par muestran códigos `12…17` y `84` sin función asignada.
+- El índice de pistas usa solo `ntrackuni` (`0…9`); las decenas mostradas en pantalla no seleccionan pista de forma coherente. Hay que definir si son 10 o 100 pistas.
+- A7 se usa actualmente para SYNC; si se agregan pedales de expresión habrá que reasignar pines o separar un perfil MIDI-only.

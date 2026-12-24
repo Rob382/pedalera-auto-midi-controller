@@ -331,7 +331,7 @@ void accion_5(){
   }
   if (select == HIGH && currentMillis - lastselect > 700){
     presetbank = (membankdec * 10) + membankuni;
-    eeprombank = (presetbank * 20);
+    eeprombank = EEPROM_BANK_START + (presetbank * EEPROM_BANK_SIZE);
     for (byte indice = 0; indice < 10; indice++){
       trackdecarray[indice] = EEPROM.read(eeprombank + indice);
       Serial.print("eeprom dir = ");
@@ -452,7 +452,7 @@ void accion_4(){
   }
   if (select == HIGH && currentMillis - lastselect > 700){
     presetbank = (membankdec * 10) + membankuni;
-    eeprombank = (presetbank * 20);
+    eeprombank = EEPROM_BANK_START + (presetbank * EEPROM_BANK_SIZE);
     for (byte indice = 0; indice < 10; indice++){
       EEPROM.update(eeprombank + indice, trackdecarray[indice]);
       Serial.print("eeprom dir = ");

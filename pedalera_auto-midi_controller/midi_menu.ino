@@ -182,7 +182,7 @@ void midi_menu_accion_2(){
     int suma = ((noteC*100) + (noteD*10) + noteU);
     if(suma <= 255){
       note[midichannel -1][nbutton - 1] = suma;
-      EEPROM.update((621 + (nbutton -1)+((midichannel - 1) * 8)), suma);
+      EEPROM.update((EEPROM_NOTES_START + (nbutton -1)+((midichannel - 1) * 8)), suma);
     }
     else{
      Display.setSegments(letter_E, 1, 0);
@@ -276,7 +276,7 @@ void midi_menu_accion_4(){
   }
   if (select == HIGH && currentMillis - lastselect > 700){
     command[midichannel -1][nbutton - 1] = commandvalue;
-    EEPROM.update((685 + (nbutton -1)+((midichannel - 1) * 8)), commandvalue);
+    EEPROM.update((EEPROM_COMMANDS_START + (nbutton -1)+((midichannel - 1) * 8)), commandvalue);
     midi_menustate = 1;
     lastselect = millis();
     select = LOW;
