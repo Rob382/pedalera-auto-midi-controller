@@ -23,6 +23,46 @@ El firmware conserva los dos modos en el mismo sketch:
 
 Actualmente hay **8 plantillas × 8 botones = 64 comandos MIDI**. La plantilla seleccionada coincide con el canal MIDI (`1…8`).
 
+### Configurar un botón MIDI (nota/CC y función)
+
+Cada botón de cada canal/plantilla guarda dos valores en EEPROM:
+
+- **Valor (`note`):** número de nota o de CC (`0…127` para MIDI).
+- **Función (`command`):** `0` = `NOTE`, `1` = `CC`, `2` = `Toggle CC` (`TOGG`).
+
+En una EEPROM nueva o migrada desde una EEPROM virgen estos valores pueden estar en `255` (`0xFF`). En ese caso el botón **no envía nada** porque `command = 255` no coincide con `NOTE`, `CC` ni `TOGG`. Cambiar de canal con `ALT + SW` no envía MIDI: solo selecciona el canal/plantilla.
+
+Pasos para editar el valor de un botón (por ejemplo una nota):
+
+1. En modo MIDI, mantener **ALT** durante 1.5 s para entrar al menú MIDI (`MIDI` → `COFG` → `BUT1`…).
+2. Elegir el botón con **SW4** (subir) o **SW8** (bajar).
+3. Pulsar **ALT** para entrar a editar el valor numérico.
+4. El cursor empieza en las unidades (parpadeando). Cambiar el dígito con **SW4** (+) o **SW8** (-). Pasar de dígito con **SW3** (unidades → decenas → centenas).
+5. Pulsar **ALT** para guardar el valor. Se pasa a la pantalla `FUNC`.
+6. En `FUNC`, elegir con **SW4** / **SW8**:
+   - `NOTE`
+   - `CC`
+   - `TOGG`
+   Si el botón venía con `command = 255`, la pantalla puede quedar vacía hasta pulsar **SW4** o **SW8** para seleccionar una función.
+7. Pulsar **ALT** para guardar la función. Vuelve a `BUT1`… para editar otro botón.
+8. Salir del menú con **SW7** (`PLAY` y luego el canal `CH n`).
+
+Notas:
+
+- Usar valores `0…127` para nota/CC. El menú actual permite hasta `255`; validar ese rango queda como pendiente.
+- Para `CC` y `Toggle CC`, el número editado es el número de controlador CC.
+- Los cambios se guardan con `EEPROM.update()`: solo se escribe la EEPROM cuando el valor cambia.
+
+### Diagnóstico: no llega MIDI a Hairless / loopMIDI / Reaper
+
+- En Hairless activa **Debug MIDI messages**; al pulsar un botón configurado deben aparecer `Note On/Off` o `Control Change`.
+- Si Hairless no muestra nada y loopMIDI sigue con **Total data = 0**:
+  - Verifica que el display esté en `CH 1`…`CH 8` y que `ALT` esté apagado (si `ALT` está activo, los botones cambian de canal en vez de enviar MIDI).
+  - Revisa que el botón tenga una función `FUNC` válida configurada en la EEPROM (ver sección anterior).
+  - Cierra el Monitor Serie de Arduino y cualquier programa que esté usando el COM del Nano.
+  - Confirma que Hairless use el puerto COM correcto a **115200** baudios.
+- En Reaper, el puerto de loopMIDI debe estar habilitado como **MIDI Input** y la pista debe tener seleccionada esa entrada MIDI con **Monitor input** activo.
+
 ### Modo pedalera
 
 - Normalmente el display TM1637 muestra en qué track está: `TR0x` (por ejemplo `TR00`, `TR01`, …), además de mensajes de función cuando corresponde.
