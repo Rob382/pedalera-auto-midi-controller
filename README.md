@@ -11,11 +11,11 @@ El firmware conserva los dos modos en el mismo sketch:
 
 ### Modo MIDI
 
-- **Es el modo inicial al encender.** El display TM1637 muestra `CX01`…`CX08` según la plantilla/canal activa.
-- **Pasar a modo pedalera:** mantener **SW5 + SW6** durante 1.5 s. Al cumplirse ese tiempo, los LEDs de **D2** y **D13** parpadean juntos de forma indefinida hasta que se sueltan ambos botones; recién entonces se cambia de modo y se muestra `TRxx`.
+- **Es el modo inicial al encender.** El display TM1637 muestra `CH 1`…`CH 8` según el canal/plantilla activa (`C`, `H`, tercer dígito en blanco y el número de canal). El tercer dígito se deja vacío porque solo hay 8 canales y se usa como espaciador.
+- **Pasar a modo pedalera:** mantener **SW5 + SW6** durante 1.5 s. Al cumplirse ese tiempo, los LEDs de **D2** y **D13** parpadean juntos de forma indefinida hasta que se sueltan ambos botones; recién entonces se cambia de modo y se muestra el track actual (`TR0x`, por ejemplo `TR00`).
 - Mientras se mantiene la pareja SW5 + SW6 para cambiar de modo, no se envían mensajes MIDI de esos dos botones.
 - **Menú MIDI:** mantener pulsado **ALT** durante 1.5 s.
-- **Cambiar de plantilla / canal:** pulsar **ALT** y luego **SW1…SW8** para seleccionar la plantilla 1…8 (`CX01`…`CX08`).
+- **Cambiar de plantilla / canal:** pulsar **ALT** y luego **SW1…SW8** para seleccionar la plantilla 1…8 (`CH 1`…`CH 8`).
 - Cada plantilla tiene 8 botones configurables como:
   - `NOTE` (Note On al pulsar, Note Off al soltar; velocidad 94)
   - `CC` (CC 127 al pulsar, CC 0 al soltar)
@@ -25,8 +25,8 @@ Actualmente hay **8 plantillas × 8 botones = 64 comandos MIDI**. La plantilla s
 
 ### Modo pedalera
 
-- El display TM1637 muestra el estado (`TR00`, mensajes de función, etc.).
-- **Volver a modo MIDI:** mantener pulsados **SW5 + SW6** durante 1.5 s. Los LEDs de **D2** y **D13** parpadean juntos hasta que se sueltan ambos botones; recién entonces se muestra `MIDI` y luego `CX01`…`CX08`.
+- Normalmente el display TM1637 muestra en qué track está: `TR0x` (por ejemplo `TR00`, `TR01`, …), además de mensajes de función cuando corresponde.
+- **Volver a modo MIDI:** mantener pulsados **SW5 + SW6** durante 1.5 s. Los LEDs de **D2** y **D13** parpadean juntos hasta que se sueltan ambos botones; recién entonces se muestra `MIDI` y luego `CH 1`…`CH 8`.
 - **Menú de configuración de pedalera:** mantener pulsados **SW1 + SW2** durante 1.5 s.
 
 ## Mapa de pines
@@ -77,6 +77,16 @@ Al arrancar, `eepromInit()` comprueba si existe la marca del mapa v2. Si no exis
 - Antes de actualizar el firmware conviene respaldar la EEPROM del Nano.
 - Los datos que ya se hubieran corrompido en los bancos `31…37` por el solapamiento anterior no se pueden reconstruir; la migración solo garantiza que la configuración MIDI quede en una zona segura.
 - Las direcciones antiguas no se borran; dejan de usarse al quedar activo el mapa v2.
+
+### Cuidado de la EEPROM (ciclos de escritura)
+
+La EEPROM del ATmega328P tiene una vida limitada de escrituras, así que el firmware evita escribir innecesariamente:
+
+- **Arranque normal:** `eepromInit()` solo hace `EEPROM.read()` de la marca y la versión; si el mapa v2 ya está inicializado, no escribe nada. `loadMidiConfig()` solo lee `note[][]` y `command[][]`.
+- **Migración v1 → v2:** es la única escritura automática de arranque y ocurre una sola vez. Usa `EEPROM.update()` (no `EEPROM.write()`), que solo escribe el byte cuando el valor nuevo es distinto del actual. La marca y la versión se escriben al final, así que si se corta la alimentación a mitad de la migración, el siguiente arranque la reintenta.
+- **Guardado desde los menús:** los cambios de bancos de pedalera y de configuración MIDI usan `EEPROM.update()`; nunca `EEPROM.write()`.
+- **Grabar firmware nuevo por USB no borra la EEPROM:** al volver a arrancar, la marca v2 sigue ahí y no se repite la migración ni se escriben valores por defecto. Aun así, conviene respaldar la EEPROM antes de reprogramar.
+- Regla para futuros cambios: leer primero y usar `EEPROM.update()` (modo upgrade) en lugar de `EEPROM.write()`; si un dato ya está en EEPROM, no reescribirlo en cada arranque.
 
 ## MIDI por USB con laptop
 
