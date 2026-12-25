@@ -187,8 +187,6 @@ function process_need_zero(p1, p2) global()
 // Guarda una copia del buffer de una pista (y su estado) en el buffer de undo.
 // Un solo nivel global: el siguiente overdub o clear reemplaza la copia.
 function guardar_undo(rec, buf, idx, dirtylen, prevst)
-  global(g_length, g_firstrec, g_undo_buf, g_undo_valid, g_undo_chan,
-         g_undo_len, g_undo_dirty, g_undo_state)
 (
   g_length > 0 && g_firstrec == 0 ? (
     memcpy(g_undo_buf, buf, g_length);
@@ -584,8 +582,6 @@ function undo_idx_for_note(m2) local(i p r)
 
 // Borra solo la pista seleccionada (deja las demas). Guarda copia para undo.
 function clear_selected() local(idx rec hay p i)
-  global(g_chan_selected, g_length, g_pos, g_offs, g_firstrec,
-         g_active_mask, g_rec_empty_mask, g_latch_pending_mask)
 (
   idx = g_chan_selected;
   idx >= 0 ? (
@@ -627,9 +623,6 @@ function clear_selected() local(idx rec hay p i)
 // Conserva el estado actual (parada/reproduciendo); si estaba grabando,
 // vuelve al estado que tenia antes de grabar.
 function undo_track(idx) local(rec target sl lr desired cur)
-  global(g_length, g_pos, g_offs, g_firstrec, g_undo_buf, g_undo_valid,
-         g_undo_chan, g_undo_len, g_undo_dirty, g_undo_state,
-         g_chan_selected, g_latch_pending_mask, g_rec_empty_mask)
 (
   g_undo_valid && g_undo_chan == idx && g_undo_len > 0 ? (
     rec = mem_stlist + idx*st_num;
