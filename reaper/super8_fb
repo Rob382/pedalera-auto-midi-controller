@@ -181,11 +181,15 @@ function setstate(st) instance(fpos_slope, fpos2_slope, rec) local(dt prev)
   // aunque ya exista otro loop o g_firstrec sea 0. Se usa para el feedback.
   prev = rec[st_state];
   st == 2 && prev != 2 ? (
-    rec[st_dirty] > 0 ? (g_rec_empty_mask &= ~(1<<this.idx)) : (g_rec_empty_mask |= 1<<this.idx);
+    rec[st_dirty] > 0 ? (
+      g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<this.idx));
+    ) : (
+      g_rec_empty_mask = g_rec_empty_mask | (1<<this.idx);
+    );
   ) : st != 2 ? (
-    g_rec_empty_mask &= ~(1<<this.idx);
+    g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<this.idx));
   ) : prev == 2 && st == 2 && g_length > 0 ? (
-    g_rec_empty_mask &= ~(1<<this.idx);
+    g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<this.idx));
   );
 
   rec[st_state] ? (

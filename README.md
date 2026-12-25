@@ -145,18 +145,63 @@ Cambios respecto de Super8 original:
 
 > Los valores por defecto se aplican a instancias nuevas de `super8_fb`. Si un proyecto ya tenía guardado el estado del plugin (Super8 guarda el mapeo en el proyecto), hay que reemplazar el FX por una instancia nueva de `super8_fb` o ajustar las notas con clic derecho. El plugin `super8` original no se reemplaza automáticamente.
 
-### Enrutado recomendado (loopMIDI + Hairless MIDI)
+### Puesta en marcha completa (loopMIDI + Hairless MIDI + REAPER)
 
-Crear dos puertos virtuales en loopMIDI, por ejemplo `pedalera` y `pedalera_fb`:
+Esta es la configuración completa para que funcionen tanto el control de la pedalera hacia REAPER como el feedback de REAPER hacia el Nano. Los nombres usados son `pedalera` (ida) y `pedalera-return` (retorno); si se usan otros nombres, deben coincidir en todos los programas.
 
-- **Hairless MIDI:**
-  - Serial: el COM del Nano (por ejemplo COM3) a **115200**.
-  - Salida MIDI de Hairless (serial → MIDI): `pedalera` (la pedalera controla REAPER).
-  - Entrada MIDI de Hairless (MIDI → serial): `pedalera_fb` (REAPER envía el feedback al Nano).
-- **REAPER:**
-  - Pista de Super8: MIDI Input = `pedalera` (monitorizar solo cuando corresponda).
-  - Enrutado de la pista de Super8: agregar `pedalera_fb` como **MIDI Hardware Output** para que salgan los CC de feedback por canal 16. Los mensajes de notas reenviados por Super8 llegan al Nano pero este solo atiende los CC 100/101 del canal 16.
-  - Usar la plantilla/instancia de Super8 acorde a la plantilla activa (`S8 1` o `S8 2`); las dos usan canal MIDI 1 en el firmware.
+#### 1. loopMIDI: dos puertos virtuales
+
+En loopMIDI crear dos puertos (botón `+`):
+
+- **`pedalera`**: ida, Nano → REAPER.
+- **`pedalera-return`**: retorno, REAPER → Nano.
+
+Dejar loopMIDI abierto mientras se usa. En `My loopback MIDI ports` deben aparecer los dos.
+
+#### 2. Hairless MIDI<->Serial Bridge
+
+Conectar el Nano por USB y abrir Hairless:
+
+- **Serial port:** el COM del Nano, por ejemplo `USB-SERIAL CH340 (COM3)`.
+- **Serial <-> MIDI Bridge On:** marcado.
+- **MIDI Out** (serial → MIDI, ida): `pedalera`.
+- **MIDI In** (MIDI → serial, retorno): `pedalera-return`.
+- **Debug MIDI messages:** opcional, para ver las notas que llegan del Nano. Con los botones de la pedalera deben aparecer `Note On`/`Note Off` del canal 1.
+- Si `pedalera-return` no aparece en la lista de **MIDI In**, cerrar y volver a abrir Hairless después de crearlo en loopMIDI.
+- Para cargar firmware nuevo al Nano hay que cerrar Hairless antes de `arduino-cli upload` (Hairless mantiene ocupado el COM3) y volver a abrirlo después. loopMIDI y REAPER pueden quedar abiertos.
+
+#### 3. REAPER: dispositivos MIDI
+
+En `Options → Preferences → Audio → MIDI Devices`:
+
+- **MIDI Inputs:**
+  - `pedalera`: habilitado (por ejemplo `Enabled` o `Enabled+Control`). Es el que trae las notas de la pedalera a REAPER.
+  - `pedalera-return`: **no** habilitarlo como input, para que el feedback no vuelva a entrar a REAPER y no se realimente.
+- **MIDI Outputs:**
+  - `pedalera-return`: doble clic o clic derecho → `Configure MIDI Output` → marcar **Enable output to this device** → `OK` → `Apply` → `OK`.
+  - `pedalera`: no hace falta habilitarlo como output; el Nano ya envía por Hairless.
+- Si alguno de los dos puertos no aparece en la lista, cerrar y volver a abrir REAPER después de crearlo en loopMIDI (REAPER enumera los puertos MIDI al arrancar).
+
+#### 4. REAPER: pista de Super8 FB
+
+1. **Elegir el plugin correcto:** en la cadena de FX de la pista, `Add FX` → buscar `super` → seleccionar **`JS: Super8 FB - Super8 con feedback para pedalera (basado en Super8 de Cockos)`**.
+   - **No** usar `JS: Super8 MIDI-controlled synchronized looper (Cockos)`: el original funciona para los botones si coinciden las notas, pero no envía el feedback, así que no actualiza LEDs ni `LoPx`.
+   - Si `Super8 FB` no aparece, cerrar y volver a abrir REAPER (o reescanear los JSFX) para que lea `%APPDATA%\REAPER\Effects\loopsamplers\super8_fb`.
+   - Si el proyecto ya tenía un Super8 cargado, conviene quitar el FX viejo y agregar una instancia nueva de `Super8 FB` para que tome las notas por defecto y el código de feedback actualizado.
+2. **Entrada MIDI de la pista:** en el selector de entrada de la pista elegir **MIDI → All MIDI Inputs → All Channels** (en REAPER puede mostrarse como `MIDI: All => All chan`). Así acepta las notas de la pedalera por `pedalera` (canal 1) y también el feedback si por error entra por otro lado; el plugin filtra lo que corresponde.
+3. **Monitorización:** activar el botón de **Record Monitoring** (altavoz) y armar la pista, o dejar el transporte reproduciendo, para que el JSFX procese audio/MIDI y ejecute `@block` (que es donde se envían los CC de feedback).
+4. **Entrada de audio del instrumento:** el audio de la guitarra debe llegar a esta pista según el enrutado que ya uses (entrada de audio de la pista o envío desde otra pista). El plugin procesa ese audio y los loops quedan en la pista (o se enrutan a `Master/Parent Send` como de costumbre).
+5. **Enrutar el feedback:** en la pista, botón **ROUTE** → **MIDI Hardware Output** → seleccionar **`pedalera-return`**, y dejar **Send to original channels**.
+   - No cambiar ese desplegable por un canal fijo: el feedback sale por el **canal 16** (`status 0xBF`) y el Nano lo escucha en ese canal. Si se reenvía como canal 1, el Nano no lo reconoce.
+   - Los mensajes de notas que Super8 reenvía por la salida MIDI también llegarán a `pedalera-return`, pero el firmware del Nano ignora todo lo que no sea CC 100/101 del canal 16.
+6. **Plantilla/instancia:** usar la instancia de `Super8 FB` acorde a la plantilla activa de la pedalera (`S8 1` = loops 1–4, `S8 2` = loops 5–8); las dos plantillas del Nano envían por el canal MIDI 1.
+
+#### 5. Comprobación rápida
+
+- En loopMIDI, el contador **Total data** de `pedalera` debe subir al pulsar botones en la pedalera.
+- En loopMIDI, el contador de `pedalera-return` debe subir al cargar `Super8 FB` (envía dos CC iniciales) y al seleccionar/reproducir/grabar loops.
+- En el Nano, el display debe alternar `S8_x` con `LoPx`/`LoP-` y los LEDs deben responder según la tabla de estado. Si `pedalera-return` sigue en 0, revisar en este orden: que el FX sea `Super8 FB`, que `pedalera-return` tenga habilitada la salida en Preferences → MIDI Devices, y que la pista tenga `MIDI Hardware Output = pedalera-return`.
+- Si `pedalera-return` aumenta pero el display sigue en `LoP-`, revisar que Hairless tenga `MIDI In = pedalera-return`, que el Nano esté en modo MIDI con el firmware actualizado y que el feedback salga por el canal 16.
 
 ## Feedback hacia la Nano, display y LEDs en modo MIDI
 
@@ -219,10 +264,10 @@ El Nano no tiene USB-MIDI nativo; usa su conversor USB-serial. El firmware traba
 
 1. Conectar el Nano por USB e instalar el driver del chip USB-serial (CH340/CH341 o FTDI según la placa).
 2. Abrir Hairless MIDI y seleccionar el puerto COM del Nano a **115200 baudios**.
-3. Configurar los puertos virtuales de loopMIDI (`pedalera` y `pedalera_fb`) según el enrutado de arriba.
+3. Configurar los puertos virtuales de loopMIDI (`pedalera` y `pedalera-return`) según el enrutado de arriba.
 4. En la pedalera, entrar a modo MIDI y probar los botones.
 
-> Nota: el sketch llama a `MIDI.begin(MIDI_CHANNEL_OFF)` y después a `Serial.begin(115200)`, por lo que el envío físico de MIDI sale por el UART a 115200 a través de Hairless, no a 31250 directo. El mismo Serial se usa para leer el feedback que llega desde `pedalera_fb`.
+> Nota: el sketch llama a `MIDI.begin(MIDI_CHANNEL_OFF)` y después a `Serial.begin(115200)`, por lo que el envío físico de MIDI sale por el UART a 115200 a través de Hairless, no a 31250 directo. El mismo Serial se usa para leer el feedback que llega desde `pedalera-return`.
 
 ## Compilar y subir
 
