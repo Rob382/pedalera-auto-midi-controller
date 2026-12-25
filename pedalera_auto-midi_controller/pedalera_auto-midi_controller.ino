@@ -8,13 +8,17 @@
 TM1637Display Display(CLK, DIO);
 
 //*****************************************EEPROM maps***************************************************
-// Mapa v2 (actual):
+// Mapa v3 (actual):
 //   0..799    : 40 bancos de pedalera x 20 bytes (10 decenas + 10 unidades)
 //   800..863  : note[8][8] (64 bytes)
 //   864..927  : command[8][8] (64 bytes)
 //   928..999  : libre
 //   1000..1002: magia + version del mapa
 //   1003..1023: libre
+// Plantillas MIDI:
+//   1..6: CH 1..CH 6 (canal = plantilla)
+//   7   : S8_2 (loops 5..8, envia por canal 1)
+//   8   : S8_1 (loops 1..4, envia por canal 1)
 // Mapa v1 (anterior, solo para migrar):
 //   621..684  : note[8][8] (se solapaba con los bancos 31..37)
 //   685..748  : command[8][8] (se solapaba con los bancos 31..37)
@@ -28,14 +32,15 @@ const uint16_t EEPROM_LAYOUT_MAGIC2_ADDR = 1001;
 const uint16_t EEPROM_LAYOUT_VERSION_ADDR = 1002;
 const uint8_t EEPROM_LAYOUT_MAGIC1 = 0x50; // 'P'
 const uint8_t EEPROM_LAYOUT_MAGIC2 = 0x4D; // 'M'
-const uint8_t EEPROM_LAYOUT_VERSION = 2;
+const uint8_t EEPROM_LAYOUT_VERSION = 3;
 const uint16_t EEPROM_OLD_NOTES_START = 621;
 const uint16_t EEPROM_OLD_COMMANDS_START = 685;
 
 //*****************************************midi configs**************************************************
 MIDI_CREATE_DEFAULT_INSTANCE();
 byte midi_active = true; // arranca en modo MIDI; SW5+SW6 1.5 s cambia a pedalera
-byte midichannel = 1;
+byte midiplantilla = 1;  // plantilla activa 1..8 (indice de note[][]/command[][])
+byte midichannel = 1;    // canal MIDI real de la plantilla activa (S8_1 y S8_2 usan canal 1)
 byte midichannelchanged = false;
 // Se cargan desde EEPROM en setup() despues de eepromInit()/loadMidiConfig().
 byte note[8][8];
@@ -379,6 +384,7 @@ const uint8_t letter_E[] = {SEG_A | SEG_E | SEG_D | SEG_G | SEG_F,};
 const uint8_t letter_X[] = {SEG_B | SEG_C | SEG_G | SEG_E | SEG_F,};
 const uint8_t letter_V[] = {SEG_C | SEG_D | SEG_E,};
 const uint8_t letter_M[] = {SEG_A | SEG_B | SEG_C | SEG_E | SEG_F,};
+const uint8_t letter_Dash[] = {SEG_G,};                                        //-
 //const uint8_t letter_M2[] = {SEG_A | SEG_B | SEG_C | SEG_E | SEG_F,};
 
 //     para saber el tiempo que tardan las acciones
@@ -392,7 +398,7 @@ const uint8_t letter_M[] = {SEG_A | SEG_B | SEG_C | SEG_E | SEG_F,};
 //        Serial.print("resta resultado = ");
 //        Serial.println(restaresultado);
 void setup() {
-  eepromInit();       // migra el mapa v1 al mapa v2 si hace falta
+  eepromInit();       // migra el mapa v1/v2 al mapa v3 si hace falta
   loadMidiConfig();   // carga note[][] y command[][] desde el mapa actual
   MIDI.begin(MIDI_CHANNEL_OFF);
   Serial.begin(115200);
@@ -419,7 +425,7 @@ void setup() {
   Display.setBrightness(5);
   if (midi_active == true) {
     prepararEntradaMidi();
-    midichanneldisplay();   // arranque: CX01 (modo MIDI)
+    midichanneldisplay();   // arranque: CH n o S8_x (modo MIDI)
   } else {
     inicio();               // arranque: TRxx (modo pedalera)
   }
@@ -479,18 +485,22 @@ void loop() {
     currentMillis = millis();
     // SW5+SW6 mantenidos 1.5 s (y luego soltados) salen de MIDI y vuelven a pedalera.
     if (!gestionarSalidaMidi()) {
-      if (msgsent == true && currentMillis - lastmsgsent >= 1500){//mantiene mensajes por 2 segundos en pantalla
+      procesarFeedbackSerial();
+      if (msgsent == true && currentMillis - lastmsgsent >= 1500){//mantiene mensajes por 1.5 segundos en pantalla
       midichanneldisplay();
       msgsent = false;}
       readButtonALTState();
       swaltcontrol();
-      midifunction();   
+      if (!midi_menu_active) { midifunction(); }
       if (midi_menu_active == true){
-      if(midi_menustate == 4){midi_menu_4(); midi_menu_accion_4();}
-      if(midi_menustate == 3){midi_menu_3();}
-      if(midi_menustate == 2){midi_menu_2(); midi_menu_accion_2();}
-      if(midi_menustate == 1){midi_menu_1(); midi_menu_accion_1();} 
-    }
+        if(midi_menustate == 4){midi_menu_4(); midi_menu_accion_4();}
+        if(midi_menustate == 3){midi_menu_3();}
+        if(midi_menustate == 2){midi_menu_2(); midi_menu_accion_2();}
+        if(midi_menustate == 1){midi_menu_1(); midi_menu_accion_1();} 
+      } else if (esPlantillaS8() && !msgsent && !alt) {
+        actualizarDisplayS8();
+      }
+      actualizarLedsMidi();
     }
   }
 }

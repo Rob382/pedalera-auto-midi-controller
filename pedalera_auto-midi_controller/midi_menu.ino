@@ -49,6 +49,7 @@ void midi_menu_accion_1(){
     Display.setSegments(letter_Y, 1, 3);
     delay (750);
     midichanneldisplay();
+    msgsent = false;
     return;
   }
   }
@@ -62,7 +63,7 @@ void midi_menu_accion_1(){
 }
 void midi_menu_2(){
       Display.clear();
-      byte notevalue = note[midichannel -1][nbutton - 1];
+      byte notevalue = note[midiplantilla -1][nbutton - 1];
           noteC = notevalue/100;
           noteD = (notevalue - (noteC*100))/10;
           noteU = notevalue - (noteC*100 + noteD*10);
@@ -181,8 +182,8 @@ void midi_menu_accion_2(){
   if (select == HIGH && currentMillis - lastselect > 700){
     int suma = ((noteC*100) + (noteD*10) + noteU);
     if(suma <= 255){
-      note[midichannel -1][nbutton - 1] = suma;
-      EEPROM.update((EEPROM_NOTES_START + (nbutton -1)+((midichannel - 1) * 8)), suma);
+      note[midiplantilla -1][nbutton - 1] = suma;
+      EEPROM.update((EEPROM_NOTES_START + (nbutton -1)+((midiplantilla - 1) * 8)), suma);
     }
     else{
      Display.setSegments(letter_E, 1, 0);
@@ -198,24 +199,12 @@ void midi_menu_accion_2(){
   }
 }
 void midi_menu_3(){
-  mostrararray = digitalRead(11);
-
-    if (mostrararray == HIGH && currentMillis - lastmostrararray > 500){
-      Serial.print("note [0] = ");Serial.print(command[midichannel-1][0]);Serial.println(note[midichannel-1][0]);
-      Serial.print("note [1] = ");Serial.print(command[midichannel-1][1]);Serial.println(note[midichannel-1][1]);
-      Serial.print("note [2] = ");Serial.print(command[midichannel-1][2]);Serial.println(note[midichannel-1][2]);
-      Serial.print("note [3] = ");Serial.print(command[midichannel-1][3]);Serial.println(note[midichannel-1][3]);
-      Serial.print("note [4] = ");Serial.print(command[midichannel-1][4]);Serial.println(note[midichannel-1][4]);
-      Serial.print("note [5] = ");Serial.print(command[midichannel-1][5]);Serial.println(note[midichannel-1][5]);
-      Serial.print("note [6] = ");Serial.print(command[midichannel-1][6]);Serial.println(note[midichannel-1][6]);
-      Serial.print("note [7] = ");Serial.print(command[midichannel-1][7]);Serial.println(note[midichannel-1][7]);
-
-      mostrararray = LOW;
-      lastmostrararray = millis();}
+  // Depuracion por Serial deshabilitada en modo MIDI: el puerto se usa para
+  // el feedback MIDI con Hairless y texto ASCII lo ensuciaria.
 }
 
 void midi_menu_4(){
-  commandvalue = command[midichannel -1][nbutton - 1];
+  commandvalue = command[midiplantilla -1][nbutton - 1];
   
   Display.setSegments(letter_F, 1, 0);
   Display.setSegments(letter_U, 1, 1);
@@ -275,8 +264,8 @@ void midi_menu_accion_4(){
     if (button8Pin > 500){select = HIGH;}
   }
   if (select == HIGH && currentMillis - lastselect > 700){
-    command[midichannel -1][nbutton - 1] = commandvalue;
-    EEPROM.update((EEPROM_COMMANDS_START + (nbutton -1)+((midichannel - 1) * 8)), commandvalue);
+    command[midiplantilla -1][nbutton - 1] = commandvalue;
+    EEPROM.update((EEPROM_COMMANDS_START + (nbutton -1)+((midiplantilla - 1) * 8)), commandvalue);
     midi_menustate = 1;
     lastselect = millis();
     select = LOW;

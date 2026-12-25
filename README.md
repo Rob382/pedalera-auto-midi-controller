@@ -4,33 +4,55 @@ Proyecto de hardware y firmware para modificar un pedal looper de guitarra agreg
 
 El firmware conserva los dos modos en el mismo sketch:
 
-- **Modo MIDI:** es el modo inicial al encender; convierte los 8 botones en 8 comandos MIDI configurables por plantilla, para usar la pedalera como controlador desde una laptop mediante Hairless MIDI.
+- **Modo MIDI:** es el modo inicial al encender; convierte los 8 botones en 8 comandos MIDI configurables por plantilla, para usar la pedalera como controlador desde una laptop mediante Hairless MIDI + loopMIDI.
 - **Modo pedalera:** controla las salidas de los CD4066 que simulan las pulsaciones del looper, con sincronización a metrónomo y 40 bancos de configuraciones guardadas en EEPROM.
 
 ## Modos de uso
 
 ### Modo MIDI
 
-- **Es el modo inicial al encender.** El display TM1637 muestra `CH 1`…`CH 8` según el canal/plantilla activa (`C`, `H`, tercer dígito en blanco y el número de canal). El tercer dígito se deja vacío porque solo hay 8 canales y se usa como espaciador.
+- **Es el modo inicial al encender.**
+- **Plantillas 1 a 6:** el display TM1637 muestra `CH 1`…`CH 6` (letras `C`, `H`, tercer dígito en blanco y el número de plantilla). Cada plantilla envía por su mismo canal MIDI (plantilla 1 → canal 1, …, plantilla 6 → canal 6).
+- **Plantillas S8:** los slots 7 y 8 son plantillas para el plugin modificado `super8_fb` y **ambas envían por el canal MIDI 1**:
+  - **Slot 7 (`S8 2`)**: loops 5, 6, 7 y 8.
+  - **Slot 8 (`S8 1`)**: loops 1, 2, 3 y 4.
+  - El display alterna cada 500 ms entre `S8_1` / `S8_2` (según la plantilla activa) y `LoPx`, donde `x` es el loop realmente seleccionado en Super8 (1 a 8). Si no hay ninguna pista seleccionada muestra `LoP-`. El loop mostrado en `LoPx` es el que informa Super8 por feedback, aunque no pertenezca a la plantilla activa.
 - **Pasar a modo pedalera:** mantener **SW5 + SW6** durante 1.5 s. Al cumplirse ese tiempo, los LEDs de **D2** y **D13** parpadean juntos de forma indefinida hasta que se sueltan ambos botones; recién entonces se cambia de modo y se muestra el track actual (`TR0x`, por ejemplo `TR00`).
 - Mientras se mantiene la pareja SW5 + SW6 para cambiar de modo, no se envían mensajes MIDI de esos dos botones.
 - **Menú MIDI:** mantener pulsado **ALT** durante 1.5 s.
-- **Cambiar de plantilla / canal:** pulsar **ALT** y luego **SW1…SW8** para seleccionar la plantilla 1…8 (`CH 1`…`CH 8`).
-- Cada plantilla tiene 8 botones configurables como:
-  - `NOTE` (Note On al pulsar, Note Off al soltar; velocidad 94)
-  - `CC` (CC 127 al pulsar, CC 0 al soltar)
-  - `Toggle CC` (alterna CC 127 / CC 0 en cada pulsación)
+- **Cambiar de plantilla:** pulsar **ALT** y luego **SW1…SW8** para seleccionar la plantilla 1…8 (sin enviar MIDI).
 
-Actualmente hay **8 plantillas × 8 botones = 64 comandos MIDI**. La plantilla seleccionada coincide con el canal MIDI (`1…8`).
+#### Mapa por defecto de las plantillas S8 (canal MIDI 1)
 
-### Configurar un botón MIDI (nota/CC y función)
+Los valores por defecto se cargan en la EEPROM al pasar al mapa v3 y se pueden editar manualmente desde el menú MIDI. Todas las acciones son `NOTE` (Note On con velocidad 94 al pulsar, Note Off al soltar).
 
-Cada botón de cada canal/plantilla guarda dos valores en EEPROM:
+| Botón | Nota | `S8 1` (slot 8, loops 1–4) | `S8 2` (slot 7, loops 5–8) |
+|---|---:|---|---|
+| SW1 | 60 | rec/overdub selected | rec/overdub selected |
+| SW2 | 66 / 70 | sel loop 1 | sel loop 5 |
+| SW3 | 67 / 71 | sel loop 2 | sel loop 6 |
+| SW4 corto (< 600 ms) | 62 | double | double |
+| SW4 largo (≥ 600 ms) | 63 | halve | halve |
+| SW5 | 61 | play/stop selected | play/stop selected |
+| SW6 | 68 / 72 | sel loop 3 | sel loop 7 |
+| SW7 | 69 / 73 | sel loop 4 | sel loop 8 |
+| SW8 corto (< 600 ms) | 64 | play all | play all |
+| SW8 largo (≥ 600 ms) | 65 | kill | kill |
 
-- **Valor (`note`):** número de nota o de CC (`0…127` para MIDI).
+- **Convención de pulsación larga:** en SW4 y SW8 la nota larga es siempre `nota_corta + 1`. La nota corta se envía al soltar antes de 600 ms; la nota larga se envía al alcanzar los 600 ms mantenidos y su Note Off al soltar.
+- `sel` conserva el comportamiento original de Super8: pulsar la pista ya seleccionada la deselecciona (queda ninguna seleccionada y `LoP-`). Sin pista seleccionada, `rec/overdub selected` y `play/stop selected` no hacen nada.
+- Si se cambian notas desde el menú MIDI, hay que cambiar también el mapeo de controles en `super8_fb` (clic derecho en cada control del plugin) para que coincidan. Si en SW4 o SW8 se cambia la nota corta, la larga sigue siendo `nota_corta + 1`.
+- Las plantillas S8 tienen prioridad sobre el comportamiento genérico de `command`: con `command = NOTE`, SW4 y SW8 usan corto/largo; si se cambia el comando a `CC` o `Toggle CC`, se comportan como botones MIDI normales.
+- La acción original `rec/play selected` se conserva en `super8_fb`, pero por defecto queda sin nota asignada (`OFF`).
+
+#### Configurar un botón MIDI (nota/CC y función)
+
+Cada botón de cada plantilla guarda dos valores en EEPROM:
+
+- **Valor (`note`):** número de nota o de CC (para MIDI debe quedar en `0…127`).
 - **Función (`command`):** `0` = `NOTE`, `1` = `CC`, `2` = `Toggle CC` (`TOGG`).
 
-En una EEPROM nueva o migrada desde una EEPROM virgen estos valores pueden estar en `255` (`0xFF`). En ese caso el botón **no envía nada** porque `command = 255` no coincide con `NOTE`, `CC` ni `TOGG`. Cambiar de canal con `ALT + SW` no envía MIDI: solo selecciona el canal/plantilla.
+En una EEPROM nueva o migrada desde una EEPROM virgen, los slots 1…6 pueden quedar en `255` (`0xFF`) y sus botones no envían nada (`command = 255` no coincide con ninguna función). Los slots 7 y 8 (`S8 2` y `S8 1`) ya traen los valores por defecto de la tabla anterior.
 
 Pasos para editar el valor de un botón (por ejemplo una nota):
 
@@ -45,20 +67,22 @@ Pasos para editar el valor de un botón (por ejemplo una nota):
    - `TOGG`
    Si el botón venía con `command = 255`, la pantalla puede quedar vacía hasta pulsar **SW4** o **SW8** para seleccionar una función.
 7. Pulsar **ALT** para guardar la función. Vuelve a `BUT1`… para editar otro botón.
-8. Salir del menú con **SW7** (`PLAY` y luego el canal `CH n`).
+8. Salir del menú con **SW7** (`PLAY` y luego la pantalla de la plantilla, `CH n`, `S8_x`/`LoPx`).
 
 Notas:
 
-- Usar valores `0…127` para nota/CC. El menú actual permite hasta `255`; validar ese rango queda como pendiente.
+- El menú se aplica a la plantilla activa (el índice de plantilla es independiente del canal en los slots 7 y 8).
+- Usar valores `0…127` para nota/CC. El menú actual permite hasta `255`; validar ese rango sigue como pendiente.
 - Para `CC` y `Toggle CC`, el número editado es el número de controlador CC.
 - Los cambios se guardan con `EEPROM.update()`: solo se escribe la EEPROM cuando el valor cambia.
+- Mientras el menú MIDI está activo no se envían mensajes MIDI de los botones.
 
-### Diagnóstico: no llega MIDI a Hairless / loopMIDI / Reaper
+#### Diagnóstico: no llega MIDI a Hairless / loopMIDI / Reaper
 
-- En Hairless activa **Debug MIDI messages**; al pulsar un botón configurado deben aparecer `Note On/Off` o `Control Change`.
+- En Hairless activar **Debug MIDI messages**; al pulsar un botón configurado deben aparecer `Note On/Off` o `Control Change`.
 - Si Hairless no muestra nada y loopMIDI sigue con **Total data = 0**:
-  - Verifica que el display esté en `CH 1`…`CH 8` y que `ALT` esté apagado (si `ALT` está activo, los botones cambian de canal en vez de enviar MIDI).
-  - Revisa que el botón tenga una función `FUNC` válida configurada en la EEPROM (ver sección anterior).
+  - Verifica que el display esté en `CH 1`…`CH 8`, `S8_x` o `LoPx` y que `ALT` esté apagado (si `ALT` está activo, los botones cambian de plantilla en vez de enviar MIDI).
+  - Revisa que el botón tenga una función `FUNC` válida configurada en la EEPROM.
   - Cierra el Monitor Serie de Arduino y cualquier programa que esté usando el COM del Nano.
   - Confirma que Hairless use el puerto COM correcto a **115200** baudios.
 - En Reaper, el puerto de loopMIDI debe estar habilitado como **MIDI Input** y la pista debe tener seleccionada esa entrada MIDI con **Monitor input** activo.
@@ -66,8 +90,9 @@ Notas:
 ### Modo pedalera
 
 - Normalmente el display TM1637 muestra en qué track está: `TR0x` (por ejemplo `TR00`, `TR01`, …), además de mensajes de función cuando corresponde.
-- **Volver a modo MIDI:** mantener pulsados **SW5 + SW6** durante 1.5 s. Los LEDs de **D2** y **D13** parpadean juntos hasta que se sueltan ambos botones; recién entonces se muestra `MIDI` y luego `CH 1`…`CH 8`.
+- **Volver a modo MIDI:** mantener pulsados **SW5 + SW6** durante 1.5 s. Los LEDs de **D2** y **D13** parpadean juntos hasta que se sueltan ambos botones; recién entonces se muestra `MIDI` y luego la pantalla de la plantilla activa (`CH n`, `S8_x`/`LoPx`).
 - **Menú de configuración de pedalera:** mantener pulsados **SW1 + SW2** durante 1.5 s.
+- Los 40 bancos de pedalera de la EEPROM y el uso de LEDs en modo pedalera se mantienen sin cambios.
 
 ## Mapa de pines
 
@@ -85,9 +110,9 @@ Notas:
 | SW8 | **D18 / A4** | Botón |
 | ALT | **A6** | Entrada analógica; activo con valor `> 500` |
 | SYNC (metrónomo) | **A7** | Entrada analógica; activo con valor `>= 50` |
-| LED ALT | **D2** | Salida digital |
-| LED ALL / syncall | **D12** | Salida digital |
-| LED SYNC / clic | **D13** | LED integrado del Nano |
+| LED D2 | **D2** | Pedalera: LED ALT. Modo MIDI: LED amarillo de grabación (rec/overdub) |
+| LED D13 | **D13** | Pedalera: LED SYNC / clic integrado. Modo MIDI: LED verde de reproducción |
+| LED ALL / syncall | **D12** | Salida digital (modo pedalera) |
 | CD4066 Play/Rec (`sw1ctrl`) | **D9** | Salida digital |
 | CD4066 Stop (`sw2ctrl`) | **D10** | Salida digital |
 | CD4066 Undo (`sw3ctrl`) | **D14 / A0** | Salida digital |
@@ -96,48 +121,108 @@ Notas:
 
 Los botones se leen como `INPUT` y activos en **HIGH**, igual que en el firmware original.
 
-## EEPROM (mapa v2)
+## Super8 FB en REAPER
 
-La EEPROM del ATmega328P tiene 1024 bytes. El mapa actual separa los bancos de pedalera de la configuración MIDI para evitar que se sobrescriban entre sí:
+El Super8 original de Cockos **no se modifica**. La copia adaptada para pedalera se instala en:
+
+`%APPDATA%\REAPER\Effects\loopsamplers\super8_fb`
+
+También se guarda una copia versionada en `reaper/super8_fb` del repositorio. Conserva la cabecera y los avisos LGPL v2+ de Cockos.
+
+Cambios respecto de Super8 original:
+
+- Dos acciones globales nuevas:
+  - `rec/overdub selected` (nota por defecto **60**): envía `rec/overdub` (`note1`) a la pista seleccionada.
+  - `play/stop selected` (nota por defecto **61**): envía `play/stop` (`note2`) a la pista seleccionada.
+- Notas por defecto orientadas a la pedalera:
+  - Globales: kill **65**, halve **63**, double **62**, play all **64**, rec/overdub selected **60**, play/stop selected **61**.
+  - Selección de pista (`note3`): pistas 1…8 → notas **66…73**. Así `S8 1` usa 66…69 (loops 1–4) y `S8 2` usa 70…73 (loops 5–8).
+  - Se mantiene `rec/play selected` original; queda en `OFF` por defecto.
+- Feedback CC por **canal MIDI 16** (status `0xBF`) hacia el Nano, emitido solo cuando cambia el estado:
+  - **CC 100:** pista seleccionada; `0` = ninguna, `1…8` = pista.
+  - **CC 101:** estado; `0` = parada vacía, `1` = parada con contenido, `2` = reproduciendo, `3` = grabación inicial en pista vacía (primera pasada, fije o no la longitud), `4` = overdub (grabar sobre una pista que ya tiene contenido).
+- UI compacta con fuente Arial 16 (`@gfx 630 620`): cajas de parámetros de 38×40 px, loops 4 columnas × 2 filas y botones globales de colores en 5 columnas × 2 filas (90 px de alto).
+
+> Los valores por defecto se aplican a instancias nuevas de `super8_fb`. Si un proyecto ya tenía guardado el estado del plugin (Super8 guarda el mapeo en el proyecto), hay que reemplazar el FX por una instancia nueva de `super8_fb` o ajustar las notas con clic derecho. El plugin `super8` original no se reemplaza automáticamente.
+
+### Enrutado recomendado (loopMIDI + Hairless MIDI)
+
+Crear dos puertos virtuales en loopMIDI, por ejemplo `pedalera` y `pedalera_fb`:
+
+- **Hairless MIDI:**
+  - Serial: el COM del Nano (por ejemplo COM3) a **115200**.
+  - Salida MIDI de Hairless (serial → MIDI): `pedalera` (la pedalera controla REAPER).
+  - Entrada MIDI de Hairless (MIDI → serial): `pedalera_fb` (REAPER envía el feedback al Nano).
+- **REAPER:**
+  - Pista de Super8: MIDI Input = `pedalera` (monitorizar solo cuando corresponda).
+  - Enrutado de la pista de Super8: agregar `pedalera_fb` como **MIDI Hardware Output** para que salgan los CC de feedback por canal 16. Los mensajes de notas reenviados por Super8 llegan al Nano pero este solo atiende los CC 100/101 del canal 16.
+  - Usar la plantilla/instancia de Super8 acorde a la plantilla activa (`S8 1` o `S8 2`); las dos usan canal MIDI 1 en el firmware.
+
+## Feedback hacia la Nano, display y LEDs en modo MIDI
+
+`super8_fb` envía por canal 16 los CC 100 (pista) y 101 (estado) cuando alguno cambia. El firmware los lee por Serial (Hairless In) y actualiza:
+
+| Pista seleccionada | Estado | LED verde D13 (play) | LED amarillo D2 (rec) |
+|---|---|---|---|
+| Ninguna | — | apagado | apagado |
+| Seleccionada | Parada vacía | apagado | apagado |
+| Seleccionada | Parada con contenido | parpadea solo | apagado |
+| Seleccionada | Reproduciendo | fijo encendido | apagado |
+| Seleccionada | Grabación inicial en pista vacía (primera pasada) | apagado | parpadea solo |
+| Seleccionada | Overdub (pista con contenido) | parpadea | parpadea |
+
+- En modo MIDI el LED `D2` **no** se usa como indicador de ALT; ALT se ve en el display (`ALT` / `NAL`).
+- En modo pedalera los LEDs y los bancos de pedalera quedan con el comportamiento anterior.
+- Display: en plantillas S8 alterna `S8_x` y `LoPx`/`LoP-` cada 500 ms. En slots 1…6 muestra `CH n`.
+
+## EEPROM (mapa v3)
+
+La EEPROM del ATmega328P tiene 1024 bytes. El mapa actual separa los bancos de pedalera de la configuración MIDI:
 
 | Direcciones | Uso |
 |---|---|
-| `0…799` | 40 bancos de pedalera × 20 bytes (10 decenas + 10 unidades por banco) |
+| `0…799` | 40 bancos de pedalera × 20 bytes (10 decenas + 10 unidades por banco). **No se tocan.** |
 | `800…863` | `note[8][8]` — valores de nota/CC de MIDI |
 | `864…927` | `command[8][8]` — tipo de comando MIDI (`0` NOTE, `1` CC, `2` Toggle CC) |
 | `928…999` | Libre |
-| `1000…1002` | Marca de mapa (`'P'`, `'M'`) y versión (`2`) |
+| `1000…1002` | Marca de mapa (`'P'`, `'M'`) y versión (`3`) |
 | `1003…1023` | Libre |
 
-### Migración automática desde el mapa anterior
+### Plantillas MIDI y migración automática
 
-Al arrancar, `eepromInit()` comprueba si existe la marca del mapa v2. Si no existe, copia una sola vez la configuración MIDI desde las direcciones antiguas (`621…684` notas y `685…748` comandos) a las nuevas (`800…863` y `864…927`) y después escribe la marca y la versión.
+| Slot / plantilla | Índice `note[][]` / `command[][]` | Envío MIDI | Uso |
+|---|---|---|---|
+| 1…6 | 0…5 | Canales 1…6 | Botones MIDI genéricos |
+| 7 | 6 | Canal 1 | `S8 2` (loops 5…8) |
+| 8 | 7 | Canal 1 | `S8 1` (loops 1…4) |
 
-- Los bancos de pedalera no se mueven: siguen en `0…799`.
-- Antes de actualizar el firmware conviene respaldar la EEPROM del Nano.
-- Los datos que ya se hubieran corrompido en los bancos `31…37` por el solapamiento anterior no se pueden reconstruir; la migración solo garantiza que la configuración MIDI quede en una zona segura.
-- Las direcciones antiguas no se borran; dejan de usarse al quedar activo el mapa v2.
+- **EEPROM con mapa v1 o virgen:** al arrancar, `eepromInit()` copia los 64 bytes de notas y 64 de comandos desde las direcciones antiguas (`621…684` y `685…748`) a las nuevas (`800…927`), aplica los valores por defecto de los slots 7 y 8 y escribe la marca/versión al final.
+- **EEPROM con mapa v2:** conserva los slots 1…6, aplica los valores por defecto de los slots 7 y 8 y actualiza la versión a 3.
+- **EEPROM con mapa v3:** no escribe nada al arrancar.
+- Los bancos de pedalera (`0…799`) nunca se mueven ni se modifican en la migración.
+- Las direcciones antiguas no se borran; dejan de usarse al quedar activo el mapa v3.
+- Los datos que ya se hubieran corrompido en los bancos 31…37 por el solapamiento de versiones anteriores no se pueden reconstruir.
 
 ### Cuidado de la EEPROM (ciclos de escritura)
 
 La EEPROM del ATmega328P tiene una vida limitada de escrituras, así que el firmware evita escribir innecesariamente:
 
-- **Arranque normal:** `eepromInit()` solo hace `EEPROM.read()` de la marca y la versión; si el mapa v2 ya está inicializado, no escribe nada. `loadMidiConfig()` solo lee `note[][]` y `command[][]`.
-- **Migración v1 → v2:** es la única escritura automática de arranque y ocurre una sola vez. Usa `EEPROM.update()` (no `EEPROM.write()`), que solo escribe el byte cuando el valor nuevo es distinto del actual. La marca y la versión se escriben al final, así que si se corta la alimentación a mitad de la migración, el siguiente arranque la reintenta.
+- **Arranque normal:** `eepromInit()` solo hace `EEPROM.read()` de la marca y la versión; si el mapa v3 ya está inicializado, no escribe nada. `loadMidiConfig()` solo lee `note[][]` y `command[][]`.
+- **Migración v1/v2 → v3:** es la única escritura automática de arranque y ocurre una sola vez. Usa `EEPROM.update()` (no `EEPROM.write()`), que solo escribe el byte cuando el valor nuevo es distinto del actual.
 - **Guardado desde los menús:** los cambios de bancos de pedalera y de configuración MIDI usan `EEPROM.update()`; nunca `EEPROM.write()`.
-- **Grabar firmware nuevo por USB no borra la EEPROM:** al volver a arrancar, la marca v2 sigue ahí y no se repite la migración ni se escriben valores por defecto. Aun así, conviene respaldar la EEPROM antes de reprogramar.
-- Regla para futuros cambios: leer primero y usar `EEPROM.update()` (modo upgrade) en lugar de `EEPROM.write()`; si un dato ya está en EEPROM, no reescribirlo en cada arranque.
+- **Grabar firmware nuevo por USB no borra la EEPROM:** al volver a arrancar, la marca v3 sigue allí y no se repite la migración ni se escriben valores por defecto. Aun así, conviene respaldar la EEPROM antes de reprogramar.
+- Regla para futuros cambios: leer primero y usar `EEPROM.update()` en lugar de `EEPROM.write()`; si un dato ya está en EEPROM, no reescribirlo en cada arranque.
 
 ## MIDI por USB con laptop
 
-El Nano no tiene USB-MIDI nativo; usa su conversor USB-serial. Por ahora el firmware trabaja con **Hairless MIDI<->Serial Bridge** a **115200 baudios**:
+El Nano no tiene USB-MIDI nativo; usa su conversor USB-serial. El firmware trabaja con **Hairless MIDI<->Serial Bridge** a **115200 baudios**:
 
 1. Conectar el Nano por USB e instalar el driver del chip USB-serial (CH340/CH341 o FTDI según la placa).
 2. Abrir Hairless MIDI y seleccionar el puerto COM del Nano a **115200 baudios**.
-3. Activar el puerto MIDI virtual de Hairless y seleccionarlo como entrada en la DAW.
+3. Configurar los puertos virtuales de loopMIDI (`pedalera` y `pedalera_fb`) según el enrutado de arriba.
 4. En la pedalera, entrar a modo MIDI y probar los botones.
 
-> Nota: el sketch llama a `MIDI.begin()` y después a `Serial.begin(115200)`, por lo que el envío físico de MIDI sale por el UART a 115200 a través de Hairless, no a 31250 directo.
+> Nota: el sketch llama a `MIDI.begin(MIDI_CHANNEL_OFF)` y después a `Serial.begin(115200)`, por lo que el envío físico de MIDI sale por el UART a 115200 a través de Hairless, no a 31250 directo. El mismo Serial se usa para leer el feedback que llega desde `pedalera_fb`.
 
 ## Compilar y subir
 
@@ -150,6 +235,8 @@ arduino-cli lib install "TM1637"
 arduino-cli compile --fqbn arduino:avr:nano pedalera_auto-midi_controller
 arduino-cli upload -p COM3 --fqbn arduino:avr:nano pedalera_auto-midi_controller
 ```
+
+> Si `arduino-cli upload` da `Acceso denegado` en COM3, cerrar Hairless MIDI y el Monitor Serie/IDE antes de subir. Volver a abrir Hairless después de cargar el firmware.
 
 Si la placa tiene bootloader antiguo, usar:
 
@@ -166,12 +253,15 @@ Librerías necesarias:
 - `EEPROM` (incluida en el core AVR)
 - `Controller.h` / `Controller.cpp` (incluidos en la carpeta del sketch)
 
+Última compilación verificada: **27 166 bytes de flash (88 %)** y **1 283 bytes de RAM global (62 %)**, quedando 765 bytes para variables locales/pila.
+
 ## Limitaciones y pendientes conocidos
 
-- El menú MIDI todavía permite introducir valores hasta `255`; hay que validar que nota/CC queden en `0…127` y definir valores por defecto para una EEPROM nueva.
-- La plantilla seleccionada y el canal MIDI están acoplados (`1…8`); falta decidir si se separan.
+- El menú MIDI todavía permite introducir valores hasta `255`; hay que validar que nota/CC queden en `0…127`.
+- En una EEPROM virgen los slots 1…6 quedan vacíos (`0xFF`) hasta configurarlos; los slots 7/8 ya traen defaults.
 - El bug de `syncfn()` (`lastsyncallflag == millis()`) sigue pendiente en modo pedalera.
 - La grabación sin sincronizar (SW7) solo muestra `50` y no implementa la función.
-- Las pulsaciones largas individuales y el cuarto par muestran códigos `12…17` y `84` sin función asignada.
+- Las pulsaciones largas individuales y el cuarto par muestran códigos `12…17` y `84` sin función asignada (modo pedalera).
 - El índice de pistas usa solo `ntrackuni` (`0…9`); las decenas mostradas en pantalla no seleccionan pista de forma coherente. Hay que definir si son 10 o 100 pistas.
 - A7 se usa actualmente para SYNC; si se agregan pedales de expresión habrá que reasignar pines o separar un perfil MIDI-only.
+- El feedback y los LEDs nuevos requieren la copia `super8_fb` y el segundo puerto loopMIDI; el Super8 original no los emite.

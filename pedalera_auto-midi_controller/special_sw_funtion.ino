@@ -76,7 +76,8 @@ void swaltcontrol(){
     Display.setSegments(letter_A, 1, 1);
     Display.setSegments(letter_L, 1, 2);
     Display.setSegments(letter_T, 1, 3);  
-    digitalWrite(2, LOW);
+    // En modo MIDI D2 es el LED amarillo de grabacion: no usarlo para ALT.
+    if (midi_active == false) { digitalWrite(2, LOW); }
     msgsent = true;
     lastmsgsent = currentMillis;
     shortpress8 = false;
@@ -85,7 +86,8 @@ void swaltcontrol(){
     Display.setSegments(letter_A, 1, 1);
     Display.setSegments(letter_L, 1, 2);
     Display.setSegments(letter_T, 1, 3);
-    digitalWrite(2, HIGH);
+    // En modo MIDI D2 es el LED amarillo de grabacion: no usarlo para ALT.
+    if (midi_active == false) { digitalWrite(2, HIGH); }
     if (midi_active  == false){
     msgsent = true;
     lastmsgsent = currentMillis;

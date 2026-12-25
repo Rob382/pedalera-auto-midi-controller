@@ -61,6 +61,7 @@ void prepararEntradaMidi() {
   midiExitPending = false;
   midiExitPairStart = 0;
   detenerParpadeoCambioModo();
+  resetFeedbackMidi();
 }
 
 // Pedalera -> MIDI: al cumplirse 1.5 s con SW5+SW6 se avisa con los dos LEDs
@@ -89,8 +90,10 @@ bool gestionarCambioAMidi() {
 void entrarModoMidi() {
   midi_active = true;
   prepararEntradaMidi();
+  while (Serial.available() > 0) { Serial.read(); } // descartar bytes viejos
   alt = false;
   digitalWrite(2, LOW);
+  digitalWrite(13, LOW);
   Display.clear();
   Display.setSegments(letter_M, 1, 0);
   Display.setSegments(letter_M, 1, 1);
@@ -153,12 +156,15 @@ bool gestionarSalidaMidi() {
 }
 
 void salirModoMidi() {
+  resetS8LongPress();
+  resetFeedbackMidi();
   midi_active = false;
   midi_menu_active = false;
   midi_menustate = 1;
   midichannelchanged = false;
   alt = false;
   digitalWrite(2, LOW);
+  digitalWrite(13, LOW);
 
   // Limpiar todo el estado de pulsaciones de la pedalera para que no quede
   // ningun evento pendiente al volver al modo pedalera.
