@@ -141,7 +141,13 @@ Cambios respecto de Super8 original:
 - Feedback CC por **canal MIDI 16** (status `0xBF`) hacia el Nano, emitido solo cuando cambia el estado:
   - **CC 100:** pista seleccionada; `0` = ninguna, `1…8` = pista.
   - **CC 101:** estado; `0` = parada vacía, `1` = parada con contenido, `2` = reproduciendo, `3` = grabación inicial en pista vacía (primera pasada, fije o no la longitud), `4` = overdub (grabar sobre una pista que ya tiene contenido).
-- UI compacta con fuente Arial 16 (`@gfx 630 620`): cajas de parámetros de 38×40 px, loops 4 columnas × 2 filas y botones globales de colores en 5 columnas × 2 filas (90 px de alto).
+- UI compacta con fuente Arial 16 (`@gfx 630 620`): barra superior en dos filas (24 px cada una), barra de posición en `y=48`, cajas de parámetros de 38×40 px, loops 4 columnas × 2 filas y botones globales de colores en 5 columnas × 2 filas (90 px de alto).
+- Modos de latch en la segunda fila de la barra superior:
+  - **`latch all`**: latch clásico; encola todos los Note On hasta el siguiente ciclo del loop.
+  - **`latch sel`**: latch selectivo; solo encola hasta el siguiente ciclo las acciones de transporte (`rec/overdub selected`, `play/stop selected`, `rec/play selected`, notas directas `note1`/`note2` de cada pista, `play all`/stop all y `half`/`double`). La selección (`sel`), reverse, `kill` y `x-fade` son inmediatos. La selección se refleja al instante en la UI, en `LoPx`/`LoP-` y en los LEDs del Nano.
+  - Son modos excluyentes: activar uno apaga el otro. Se guardan en la configuración del plugin.
+  - En `latch sel`, la pista destino de `rec/overdub selected`, `play/stop selected` y `rec/play selected` se resuelve en el momento de pulsar (no al llegar el latch), así que se puede hacer `sel` + acción para varios loops antes del siguiente compás y ejecutarlos todos juntos.
+  - Los loops con una acción encolada muestran un **recuadro amarillo parpadeante** hasta que se ejecuta en el siguiente compás. Para `play all`/stop all y `half`/`double` encolados se marcan los loops con contenido. Al llegar el latch se ejecutan las acciones y el recuadro vuelve a la normalidad.
 
 > Los valores por defecto se aplican a instancias nuevas de `super8_fb`. Si un proyecto ya tenía guardado el estado del plugin (Super8 guarda el mapeo en el proyecto), hay que reemplazar el FX por una instancia nueva de `super8_fb` o ajustar las notas con clic derecho. El plugin `super8` original no se reemplaza automáticamente.
 

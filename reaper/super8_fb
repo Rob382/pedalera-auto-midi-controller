@@ -54,6 +54,10 @@ desc:Super8 FB - Super8 con feedback para pedalera (basado en Super8 de Cockos)
 // - start gate: when recording the initial loop, use this gate value before starting recording 
 //   (useful for hand-shortages)
 // - latch: wait to run commands until next loop iteration
+// - latch sel (nuevo): modo de latch selectivo. Solo encola hasta el siguiente
+//   ciclo las acciones de transporte (rec/play/stop por pista, play all/stop all
+//   y half/double). La seleccion (sel), reverse y kill son inmediatos.
+//   La pista destino de rec/play/stop selected se resuelve al pulsar, no al latchear.
 
 <? nch < 1 ? nch = 8 ?>
 <? maxmem < 8 ? maxmem = 256 ?>
@@ -82,6 +86,7 @@ g_maxlen = ((g_max_alloc - 4096 - g_latchq_len*3)/g_nchan)|0; // use nearly all 
 g_infthreshdb = -120;
 g_infthresh = 10^(g_infthreshdb/20);
 g_latchmode=0;
+g_latchselmode=0;
 
 // per-channel state/configuration record (mem_stlist)
 st_monmode = 0; // mirrors chX.monmode
@@ -519,6 +524,9 @@ function reset() local(lp)
   );
   g_firstrec=g_offs=g_length=g_pos=0;
   g_rec_empty_mask=0;
+  g_latchq_used=0;
+  g_latch_pending_mask=0;
+  #latch_todo = "";
 );
 
 
@@ -543,8 +551,9 @@ ext_noinit == 0 ? (
   
   g_latchq = alloc(g_latchq_len*3);
   g_latchq_used=0;
+  #latch_todo = "";
   
-  mem_gen_sz=19;
+  mem_gen_sz=20;
   mem_gen_cfg = alloc(mem_gen_sz);
   memset(mem_gen_cfg,128,mem_gen_sz);
 
@@ -567,6 +576,7 @@ ext_noinit == 0 ? (
   (cfgp_link =     mem_gen_cfg + 16)[]=0;
   cfgp_recsel =    mem_gen_cfg + 17;
   cfgp_playstopsel = mem_gen_cfg + 18;
+  (cfgp_latchsel = mem_gen_cfg + 19)[]=0;
 
   // Notas por defecto para la pedalera (canal MIDI 1), editables en la UI.
   // Coinciden con las plantillas S8_1/S8_2 del firmware del Nano.
@@ -621,6 +631,8 @@ ext_noinit == 0 ? (
   g_fb_sel = -1;   // ultimo valor enviado por CC 100 (feedback pedalera)
   g_fb_state = -1; // ultimo valor enviado por CC 101
   g_rec_empty_mask = 0; // bit i: la pista i empezo a grabar estando vacia
+  g_latch_pending_mask = 0; // bit i: la pista i tiene una accion encolada para el latch
+  g_resolver_idx = -1; // pista resuelta por resolver_latchsel()
   
   // note1/note2: rec y play por pista (los botones globales 60/61 redirigen a
   // la pista seleccionada). note3: seleccion de pista 1..8 = notas 66..73,
@@ -693,6 +705,8 @@ function doconf() local(i,s) (
     updatechfromrec();
     g_slider_sync = cfgp_sync[];
     g_latchmode = cfgp_latch[];
+    g_latchselmode = cfgp_latchsel[];
+    g_latchmode ? (cfgp_latchsel[] = g_latchselmode = 0);
     g_slider_click_cnt = cfgp_clickcnt[]|0;
     last_w=0;
   );
@@ -815,6 +829,112 @@ function latchq_process() local(r)
   g_latchq_used=0;
 );
 
+// Latch selectivo: devuelve 1 si el mensaje es una accion de transporte que
+// debe esperar al siguiente ciclo (rec/play/stop por pista y play all/stop all).
+// La seleccion (sel), reverse, half/double y kill se manejan fuera de esta cola.
+function esTransporteSel(m2) local(i p r)
+(
+  r = 0;
+  m2 == cfgp_recsel[] || m2 == 1024+cfgp_recsel ||
+  m2 == cfgp_playstopsel[] || m2 == 1024+cfgp_playstopsel ||
+  m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel ||
+  m2 == cfgp_playall[] || m2 == 1024+cfgp_playall ? (
+    r = 1;
+  ) : m2 < 1024 ? (
+    // Notas directas de rec/play por pista (note1/note2).
+    p = mem_stlist;
+    loop(g_nchan,
+      m2 == p[st_note1] || m2 == p[st_note2] ? r = 1;
+      p += st_num;
+    );
+  );
+  r;
+);
+
+// Latch selectivo: resuelve al momento de pulsar la pista seleccionada para
+// rec/overdub selected, play/stop selected y rec/play selected. Devuelve -1 si
+// no hay pista seleccionada (la accion se descarta). Play all y las notas
+// directas de pista se encolan tal cual.
+function resolver_latchsel(m2) local(p r i)
+(
+  r = -1;
+  g_resolver_idx = -1;
+  p = mem_stlist + g_chan_selected*st_num;
+  (m2 == cfgp_recsel[] || m2 == 1024+cfgp_recsel) ? (
+    g_chan_selected >= 0 ? (
+      r = 1024 + p + st_note1;
+      g_resolver_idx = g_chan_selected;
+    );
+  ) : (m2 == cfgp_playstopsel[] || m2 == 1024+cfgp_playstopsel) ? (
+    g_chan_selected >= 0 ? (
+      r = 1024 + p + st_note2;
+      g_resolver_idx = g_chan_selected;
+    );
+  ) : (m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel) ? (
+    g_chan_selected >= 0 ? (
+      r = 1024 + p + st_note1 + (p[st_state] ? 1 : 0);
+      g_resolver_idx = g_chan_selected;
+    );
+  ) : (m2 == cfgp_playall[] || m2 == 1024+cfgp_playall) ? (
+    r = 1024 + cfgp_playall;
+  ) : m2 < 1024 ? (
+    // Nota directa de rec/play de una pista: resolver a pista concreta.
+    p = mem_stlist;
+    i = 0;
+    loop(g_nchan,
+      m2 == p[st_note1] ? (
+        r = 1024 + p + st_note1;
+        g_resolver_idx = i;
+      ) : m2 == p[st_note2] ? (
+        r = 1024 + p + st_note2;
+        g_resolver_idx = i;
+      );
+      p += st_num;
+      i += 1;
+    );
+  );
+  r;
+);
+
+// Marca como pendientes (parpadeo amarillo en la UI) las pistas con contenido.
+function marcarPendienteTodos() local(i p)
+(
+  p = mem_stlist;
+  i = 0;
+  loop(g_nchan,
+    p[st_dirty] > 0 || p[st_state] ? (
+      g_latch_pending_mask = g_latch_pending_mask | (1<<i);
+    );
+    p += st_num;
+    i += 1;
+  );
+  0;
+);
+
+// Hay un ciclo en curso al que se pueda encolar una accion?
+function latchSelActivo() local(r)
+(
+  r = 0;
+  g_latchselmode && g_length > 0 && g_pos != 0 && !g_firstrec ? (
+    cfgp_sync[] == 0 ? (
+      g_active_mask != 0 ? r = 1;
+    ) : (
+      (play_state & 1) ? r = 1;
+    );
+  );
+  r;
+);
+
+function encolarHalfLatch() (
+  strlen(#latch_todo)<100 ? strcat(#latch_todo, "h");
+  marcarPendienteTodos();
+);
+
+function encolarDoubleLatch() (
+  strlen(#latch_todo)<100 ? strcat(#latch_todo, "d");
+  marcarPendienteTodos();
+);
+
 
 function tonegen(x) (
   1/*change to 0 for sine*/ ? (
@@ -842,19 +962,44 @@ function generate_click()
 
 g_latchq_used>0 && (g_pos == 0 || g_firstrec) ? latchq_process();
 
+// Latch selectivo: pasar al hilo de UI las acciones de longitud encoladas
+// (half/double) justo al llegar el siguiente ciclo.
+strlen(#latch_todo) > 0 && (g_pos == 0 || g_firstrec) ? (
+  strlen(#mainthread_todo) < 100 ? (
+    strcat(#mainthread_todo, #latch_todo);
+    #latch_todo = "";
+  );
+);
+// Al llegar el ciclo ya se ejecutaron las acciones encoladas: quitar el aviso.
+g_latch_pending_mask != 0 && (g_pos == 0 || g_firstrec) ? (
+  g_latch_pending_mask = 0;
+);
+
 while (sidx == nextmsg_offs)
 (
   nextmsg_1 == 0xb0 ? ( nextmsg_1 = 0x90; nextmsg_2 += 129; ) :
   nextmsg_1 == 0xc0 ? ( nextmsg_1 = 0x90; nextmsg_2 += 129*2; nextmsg_3=127; );
 
   nextmsg_1 == 0x90 && nextmsg_3 != 0  ? (
-    (!g_latchmode || g_pos == 0 || g_firstrec) ? (
-      chan_onmsg(nextmsg_1,nextmsg_2,nextmsg_3);    
-    ) : (
+    (g_latchmode && g_pos != 0 && !g_firstrec) ? (
+      // Latch clasico: encola todos los mensajes Note On.
       latchq_add(nextmsg_1,nextmsg_2,nextmsg_3);
+    ) : (latchSelActivo() && esTransporteSel(nextmsg_2)) ? (
+      // Latch selectivo: solo transporte, resolviendo la pista al pulsar.
+      r = resolver_latchsel(nextmsg_2);
+      r >= 0 ? (
+        latchq_add(nextmsg_1,r,nextmsg_3);
+        g_resolver_idx >= 0 ? (
+          g_latch_pending_mask = g_latch_pending_mask | (1<<g_resolver_idx);
+        ) : marcarPendienteTodos();
+      );
+    ) : (
+      chan_onmsg(nextmsg_1,nextmsg_2,nextmsg_3);    
     );
     
     nextmsg_2 == cfgp_reset[]        ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "r")) :
+    (nextmsg_2 == cfgp_halve[] && latchSelActivo()) ? encolarHalfLatch() :
+    (nextmsg_2 == cfgp_double[] && latchSelActivo()) ? encolarDoubleLatch() :
     nextmsg_2 == cfgp_halve[]        ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "h")) :
     nextmsg_2 == cfgp_double[]       ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "d")) :
     nextmsg_2 == cfgp_double_norep[] ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "D")) :
@@ -1274,10 +1419,13 @@ function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
     );
     is_chan_selected(i) ? mode|=8;
     rec[st_dirty] ? mode|=16;
+    g_latch_pending_mask & (1<<i) ? mode |= 1<<20; // accion encolada: parpadeo amarillo
     mode |= rec[st_monmode] << 8;
     g_firstrec ? mode |= 1<<30;
   
-    force_redraw || rec[st_lastd] != mode || ((mode&2) && now>rec[st_lastpkupd]+0.5) ? (
+    force_redraw || rec[st_lastd] != mode ||
+      ((mode&2) && now>rec[st_lastpkupd]+0.5) ||
+      ((mode&(1<<20)) && now>rec[st_lastpkupd]+0.25) ? (
       rec[st_lastd] = mode;
       rec[st_lastpkupd]=now;
       draw_button(xpos,ypos,w,h, mode&8 ? 3 : 0);
@@ -1317,6 +1465,15 @@ function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
         gfx_line(mx,my,mx+mw,my+mw);
         gfx_line(mx+mw,my,mx,my+mw);
       );      
+      
+      // Latch selectivo: recuadro amarillo parpadeante si hay accion encolada.
+      (mode & (1<<20)) && (((now*4)|0)&1) ? (
+        gfx_set(1,0.85,0);
+        gfx_rect(xpos,ypos,w,4);
+        gfx_rect(xpos,ypos+h-4,w,4);
+        gfx_rect(xpos,ypos,4,h);
+        gfx_rect(xpos+w-4,ypos,4,h);
+      );
          
       wantr=1;
     ) : (
@@ -1427,6 +1584,8 @@ function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
 
     !(last_mouse_cap&1) && (mouse_cap&1) && mouse_in(xpos,ypos,w,h) ? (
       i == cfgp_reset        ? strcat(#mainthread_todo, "r") :
+      i == cfgp_halve && latchSelActivo() ? encolarHalfLatch() :
+      i == cfgp_double && latchSelActivo() ? encolarDoubleLatch() :
       i == cfgp_halve        ? strcat(#mainthread_todo, "h") :
       i == cfgp_double       ? strcat(#mainthread_todo, "d") :
       i == cfgp_double_norep ? strcat(#mainthread_todo, "D") :
@@ -1462,7 +1621,7 @@ function draw_position(ypos) local(last_pos,last_len)
   );
 );
 
-function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastclickcount, lastvclickoffs, lastoffs, lastsync)
+function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastlatchsel, lastclickcount, lastvclickoffs, lastoffs, lastsync)
 (
   need_ref == 0 ? (
     need_ref = (lastlen != g_length || 
@@ -1470,13 +1629,14 @@ function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastcl
                 lastoffs != g_offs ||
                 lastgate != cfgp_gate[] || 
                 lastlatch != g_latchmode ||
+                lastlatchsel != g_latchselmode ||
                 lastclickcount != (cfgp_clickcnt[]|0) ||
                 lastvclickoffs != cfgp_vclick[]);
   );
 
   need_ref ? (
     gfx_set(0,0,0.3);
-    gfx_rect(0,0,gfx_w,24);
+    gfx_rect(0,0,gfx_w,48);
 
     gfx_x=66;
 
@@ -1505,7 +1665,12 @@ function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastcl
 
     lastsync == 0 ?  gate_button.draw_topbar_button(gfx_x+4,2,cfgp_gate[] < g_infthreshdb ? "gate: -inf dB" : sprintf(#,"gate: %.0fdB",lastgate));
 
-    latch_button.draw_topbar_button(gfx_x+4,2, (lastlatch=g_latchmode) ? "latch on" : "latch off");
+    // Segunda fila: latch clasico (todo) y latch selectivo (solo transporte).
+    gfx_x=8;
+    lastlatch = g_latchmode;
+    latch_button.draw_topbar_button(gfx_x+4,26, lastlatch ? "latch all: on" : "latch all: off");
+    lastlatchsel = g_latchselmode;
+    latchsel_button.draw_topbar_button(gfx_x+4,26, lastlatchsel ? "latch sel: on" : "latch sel: off");
   );
   
   (mouse_cap&1) && !(mouse_cap&2) ? ( 
@@ -1516,8 +1681,13 @@ function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastcl
         g_slider_sync = cfgp_sync[];
         g_offs = 0;
       ) : latch_button.hit_topbar_button(mouse_x,mouse_y,-1) ? (
-        // toggle
+        // Latch clasico (todo). Excluyente con el latch selectivo.
         cfgp_latch[] = g_latchmode = !g_latchmode;
+        g_latchmode ? (cfgp_latchsel[] = g_latchselmode = 0);
+      ) : latchsel_button.hit_topbar_button(mouse_x,mouse_y,-1) ? (
+        // Latch selectivo (solo transporte). Excluyente con el clasico.
+        cfgp_latchsel[] = g_latchselmode = !g_latchselmode;
+        g_latchselmode ? (cfgp_latch[] = g_latchmode = 0);
       ) : (
         (lastsync==0 && (gate_button.hit_topbar_button(mouse_x,mouse_y,cfgp_gate)||
                          length_button.hit_topbar_button(mouse_x,mouse_y,cfgp_length)||
@@ -1667,8 +1837,8 @@ function draw_trim_waveform(xpos, ypos, w, h, chan, isend)
   );
   
   draw_topbar(last_w != gfx_w || last_h != gfx_h);
-  draw_position(24);
-  draw(0, 66);
+  draw_position(48);
+  draw(0, 90);
   
   gfx_x=0;
   gfx_y=gfx_h-24;
