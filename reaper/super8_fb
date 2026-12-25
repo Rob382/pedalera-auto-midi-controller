@@ -184,6 +184,23 @@ function process_need_zero(p1, p2) global()
   nz_2 >= need_zero && nz_1 >= nz_1e && nz_0>=nz_0e ? need_zero=0;
 );
 
+// Guarda una copia del buffer de una pista (y su estado) en el buffer de undo.
+// Un solo nivel global: el siguiente overdub o clear reemplaza la copia.
+function guardar_undo(rec, buf, idx, dirtylen, prevst)
+  global(g_length, g_firstrec, g_undo_buf, g_undo_valid, g_undo_chan,
+         g_undo_len, g_undo_dirty, g_undo_state)
+(
+  g_length > 0 && g_firstrec == 0 ? (
+    memcpy(g_undo_buf, buf, g_length);
+    g_undo_chan = idx;
+    g_undo_len = g_length;
+    g_undo_dirty = dirtylen;
+    g_undo_state = prevst;
+    g_undo_valid = 1;
+  );
+  0;
+);
+
 function setstate(st) instance(fpos_slope, fpos2_slope, rec) local(dt prev)
 (
   // Marca si la grabacion arranca sobre una pista vacia (primera pasada)
@@ -265,133 +282,6 @@ function is_chan_selected(idx) (
 function setstate_for_rec(rec, state) (
   rec = (rec-mem_stlist)/st_num;
   <? loop(x=0;nch, printf("rec == %d ? ch%d.setstate(state) :\n",x,x+1); x+=1) ?> 0;
-);
-
-// Guarda una copia del buffer de una pista (y su estado) en el buffer de undo.
-// Un solo nivel global: el siguiente overdub o clear reemplaza la copia.
-function guardar_undo(rec, buf, idx, dirtylen, prevst)
-  global(g_length, g_firstrec, g_undo_buf, g_undo_valid, g_undo_chan,
-         g_undo_len, g_undo_dirty, g_undo_state)
-(
-  g_length > 0 && g_firstrec == 0 ? (
-    memcpy(g_undo_buf, buf, g_length);
-    g_undo_chan = idx;
-    g_undo_len = g_length;
-    g_undo_dirty = dirtylen;
-    g_undo_state = prevst;
-    g_undo_valid = 1;
-  );
-  0;
-);
-
-// Tras editar/restaurar una pista: limpia dirty_top, rev y fuerza redibujado.
-function refrescar_track(idx) local(p)
-(
-  <? loop(x=0;nch, printf("idx == %d ? (ch%d.dirty_top=-1; ch%d.rev_stop();) :\n",x,x+1,x+1); x+=1) ?> 0;
-  p = mem_stlist + idx*st_num;
-  p[st_lastd] = -1;
-  0;
-);
-
-// Busca la pista cuyo boton sel (note3) tiene como nota larga note3+8.
-// Devuelve el indice 0..7 o -1 si no coincide.
-function undo_idx_for_note(m2) local(i p r)
-(
-  r = -1;
-  m2 >= 0 && m2 < 128 ? (
-    p = mem_stlist;
-    i = 0;
-    loop(g_nchan,
-      r < 0 && p[st_note3] < 120 && m2 == p[st_note3] + 8 ? (r = i);
-      p += st_num;
-      i += 1;
-    );
-  );
-  r;
-);
-
-// Borra solo la pista seleccionada (deja las demas). Guarda copia para undo.
-function clear_selected() local(idx rec hay p i)
-  global(g_chan_selected, g_length, g_pos, g_offs, g_firstrec,
-         g_active_mask, g_rec_empty_mask, g_latch_pending_mask)
-(
-  idx = g_chan_selected;
-  idx >= 0 ? (
-    rec = mem_stlist + idx*st_num;
-    (rec[st_dirty] > 0 || rec[st_state] != 0) ? (
-      rec[st_dirty] > 0 ? (
-        guardar_undo(rec, rec[st_buf], idx, rec[st_dirty],
-          rec[st_state] == 1 ? 1 : 0);
-      );
-      rec[st_state] != 0 ? (setstate_for_rec(rec, 0));
-      rec[st_dirty] > 0 ? (memset(rec[st_buf], 0, rec[st_dirty]));
-      rec[st_dirty] = 0;
-      g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<idx));
-      g_latch_pending_mask = g_latch_pending_mask & (-1 - (1<<idx));
-      refrescar_track(idx);
-      g_firstrec == idx + 1 ? (
-        g_firstrec = 0;
-        g_pos = 0;
-        g_offs = 0;
-      );
-      hay = 0;
-      p = mem_stlist;
-      i = 0;
-      loop(g_nchan,
-        p[st_dirty] > 0 || p[st_state] != 0 ? (hay = 1);
-        p += st_num;
-        i += 1;
-      );
-      hay == 0 ? (
-        g_active_mask = 0;
-        g_firstrec = g_pos = g_offs = g_length = 0;
-      );
-    );
-  );
-  0;
-);
-
-// Deshace el ultimo overdub/clear de la pista idx (si el respaldo es de esa pista).
-// Conserva el estado actual (parada/reproduciendo); si estaba grabando,
-// vuelve al estado que tenia antes de grabar.
-function undo_track(idx) local(rec target sl lr desired cur)
-  global(g_length, g_pos, g_offs, g_firstrec, g_undo_buf, g_undo_valid,
-         g_undo_chan, g_undo_len, g_undo_dirty, g_undo_state,
-         g_chan_selected, g_latch_pending_mask, g_rec_empty_mask)
-(
-  g_undo_valid && g_undo_chan == idx && g_undo_len > 0 ? (
-    rec = mem_stlist + idx*st_num;
-    cur = rec[st_state];
-    desired = cur;
-    cur == 2 ? (
-      setstate_for_rec(rec, 0);
-      desired = g_undo_state ? 1 : 0;
-    );
-    target = g_length;
-    target <= 0 ? (target = g_undo_len);
-    target = min(target, g_maxlen);
-    sl = g_undo_len;
-    memcpy(rec[st_buf], g_undo_buf, min(sl, target));
-    target > sl ? (repeatbuf(rec[st_buf], sl, target));
-    g_length <= 0 ? (
-      g_length = sl;
-      g_pos = 0;
-      g_offs = 0;
-      g_firstrec = 0;
-    );
-    target = g_length;
-    rec[st_dirty] = target > sl ? target : min(g_undo_dirty, target);
-    refrescar_track(idx);
-    rec[st_state] != desired ? (setstate_for_rec(rec, desired));
-    lr = get_linked_rec(idx);
-    lr >= 0 && desired != cur ? (setstate_for_rec(lr, desired));
-    g_chan_selected = idx;
-    g_latch_pending_mask = g_latch_pending_mask & (-1 - (1<<idx));
-    g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<idx));
-    g_undo_valid = 0;
-    redraw_channels();
-  );
-  0;
 );
 
 function play_or_stop_all() local(want_state rec)
@@ -666,6 +556,115 @@ function reset() local(lp)
   #latch_todo = "";
 );
 
+// Tras editar/restaurar una pista: limpia dirty_top, rev y fuerza redibujado.
+function refrescar_track(idx) local(p)
+(
+  <? loop(x=0;nch, printf("idx == %d ? (ch%d.dirty_top=-1; ch%d.rev_stop();) :\n",x,x+1,x+1); x+=1) ?> 0;
+  p = mem_stlist + idx*st_num;
+  p[st_lastd] = -1;
+  0;
+);
+
+// Busca la pista cuyo boton sel (note3) tiene como nota larga note3+8.
+// Devuelve el indice 0..7 o -1 si no coincide.
+function undo_idx_for_note(m2) local(i p r)
+(
+  r = -1;
+  m2 >= 0 && m2 < 128 ? (
+    p = mem_stlist;
+    i = 0;
+    loop(g_nchan,
+      r < 0 && p[st_note3] < 120 && m2 == p[st_note3] + 8 ? (r = i);
+      p += st_num;
+      i += 1;
+    );
+  );
+  r;
+);
+
+// Borra solo la pista seleccionada (deja las demas). Guarda copia para undo.
+function clear_selected() local(idx rec hay p i)
+  global(g_chan_selected, g_length, g_pos, g_offs, g_firstrec,
+         g_active_mask, g_rec_empty_mask, g_latch_pending_mask)
+(
+  idx = g_chan_selected;
+  idx >= 0 ? (
+    rec = mem_stlist + idx*st_num;
+    (rec[st_dirty] > 0 || rec[st_state] != 0) ? (
+      rec[st_dirty] > 0 ? (
+        guardar_undo(rec, rec[st_buf], idx, rec[st_dirty],
+          rec[st_state] == 1 ? 1 : 0);
+      );
+      rec[st_state] != 0 ? (setstate_for_rec(rec, 0));
+      rec[st_dirty] > 0 ? (memset(rec[st_buf], 0, rec[st_dirty]));
+      rec[st_dirty] = 0;
+      g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<idx));
+      g_latch_pending_mask = g_latch_pending_mask & (-1 - (1<<idx));
+      refrescar_track(idx);
+      g_firstrec == idx + 1 ? (
+        g_firstrec = 0;
+        g_pos = 0;
+        g_offs = 0;
+      );
+      hay = 0;
+      p = mem_stlist;
+      i = 0;
+      loop(g_nchan,
+        p[st_dirty] > 0 || p[st_state] != 0 ? (hay = 1);
+        p += st_num;
+        i += 1;
+      );
+      hay == 0 ? (
+        g_active_mask = 0;
+        g_firstrec = g_pos = g_offs = g_length = 0;
+      );
+    );
+  );
+  0;
+);
+
+// Deshace el ultimo overdub/clear de la pista idx (si el respaldo es de esa pista).
+// Conserva el estado actual (parada/reproduciendo); si estaba grabando,
+// vuelve al estado que tenia antes de grabar.
+function undo_track(idx) local(rec target sl lr desired cur)
+  global(g_length, g_pos, g_offs, g_firstrec, g_undo_buf, g_undo_valid,
+         g_undo_chan, g_undo_len, g_undo_dirty, g_undo_state,
+         g_chan_selected, g_latch_pending_mask, g_rec_empty_mask)
+(
+  g_undo_valid && g_undo_chan == idx && g_undo_len > 0 ? (
+    rec = mem_stlist + idx*st_num;
+    cur = rec[st_state];
+    desired = cur;
+    cur == 2 ? (
+      setstate_for_rec(rec, 0);
+      desired = g_undo_state ? 1 : 0;
+    );
+    target = g_length;
+    target <= 0 ? (target = g_undo_len);
+    target = min(target, g_maxlen);
+    sl = g_undo_len;
+    memcpy(rec[st_buf], g_undo_buf, min(sl, target));
+    target > sl ? (repeatbuf(rec[st_buf], sl, target));
+    g_length <= 0 ? (
+      g_length = sl;
+      g_pos = 0;
+      g_offs = 0;
+      g_firstrec = 0;
+    );
+    target = g_length;
+    rec[st_dirty] = target > sl ? target : min(g_undo_dirty, target);
+    refrescar_track(idx);
+    rec[st_state] != desired ? (setstate_for_rec(rec, desired));
+    lr = get_linked_rec(idx);
+    lr >= 0 && desired != cur ? (setstate_for_rec(lr, desired));
+    g_chan_selected = idx;
+    g_latch_pending_mask = g_latch_pending_mask & (-1 - (1<<idx));
+    g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<idx));
+    g_undo_valid = 0;
+    redraw_channels();
+  );
+  0;
+);
 
 function estbpm(len) local(bpm, tsnum) global(ts_num, srate, cfgp_clickcnt)
 (
