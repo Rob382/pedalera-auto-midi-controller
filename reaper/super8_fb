@@ -659,6 +659,46 @@ function undo_track(idx) local(rec target sl lr desired cur)
   0;
 );
 
+// Marca como pendientes (parpadeo amarillo en la UI) las pistas con contenido.
+function marcarPendienteTodos() local(i p)
+(
+  p = mem_stlist;
+  i = 0;
+  loop(g_nchan,
+    p[st_dirty] > 0 || p[st_state] ? (
+      g_latch_pending_mask = g_latch_pending_mask | (1<<i);
+    );
+    p += st_num;
+    i += 1;
+  );
+  0;
+);
+
+// Hay un ciclo en curso al que se pueda encolar una accion?
+// Definidas en @init para que tambien las vea @gfx.
+function latchSelActivo() local(r)
+(
+  r = 0;
+  g_latchselmode && g_length > 0 && g_pos != 0 && !g_firstrec ? (
+    cfgp_sync[] == 0 ? (
+      g_active_mask != 0 ? (r = 1);
+    ) : (
+      (play_state & 1) ? (r = 1);
+    );
+  );
+  r;
+);
+
+function encolarHalfLatch() (
+  strlen(#latch_todo)<100 ? strcat(#latch_todo, "h");
+  marcarPendienteTodos();
+);
+
+function encolarDoubleLatch() (
+  strlen(#latch_todo)<100 ? strcat(#latch_todo, "d");
+  marcarPendienteTodos();
+);
+
 function estbpm(len) local(bpm, tsnum) global(ts_num, srate, cfgp_clickcnt)
 (
   bpm = 240.0 * srate / len;
@@ -1035,46 +1075,6 @@ function resolver_latchsel(m2) local(p r i)
   );
   r;
 );
-
-// Marca como pendientes (parpadeo amarillo en la UI) las pistas con contenido.
-function marcarPendienteTodos() local(i p)
-(
-  p = mem_stlist;
-  i = 0;
-  loop(g_nchan,
-    p[st_dirty] > 0 || p[st_state] ? (
-      g_latch_pending_mask = g_latch_pending_mask | (1<<i);
-    );
-    p += st_num;
-    i += 1;
-  );
-  0;
-);
-
-// Hay un ciclo en curso al que se pueda encolar una accion?
-function latchSelActivo() local(r)
-(
-  r = 0;
-  g_latchselmode && g_length > 0 && g_pos != 0 && !g_firstrec ? (
-    cfgp_sync[] == 0 ? (
-      g_active_mask != 0 ? r = 1;
-    ) : (
-      (play_state & 1) ? r = 1;
-    );
-  );
-  r;
-);
-
-function encolarHalfLatch() (
-  strlen(#latch_todo)<100 ? strcat(#latch_todo, "h");
-  marcarPendienteTodos();
-);
-
-function encolarDoubleLatch() (
-  strlen(#latch_todo)<100 ? strcat(#latch_todo, "d");
-  marcarPendienteTodos();
-);
-
 
 function tonegen(x) (
   1/*change to 0 for sine*/ ? (
