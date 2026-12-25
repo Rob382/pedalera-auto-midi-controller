@@ -41,6 +41,9 @@ desc:Super8 FB - Super8 con feedback para pedalera (basado en Super8 de Cockos)
 // - add to project: add active channels as .wav files to the end of the project, on their respective tracks,
 //   setting the tempo accordingly. (!) This uses a new undocumented (except for this) JSFX API...
 // - kill (click) -- delete ALL!
+// - clear selected: borra solo la pista seleccionada (deja las demas).
+// - undo por pista (nota de seleccion de pista + 8): restaura la pista del
+//   ultimo overdub o clear (un nivel global, con un buffer de respaldo).
 
 // top menu items:
 // - sync: off: classic freeform mode.
@@ -69,7 +72,7 @@ out_pin:monitor output
 out_pin:click output
 
 config: nch "Channels" 8 1 2 4 8="8 (namesake)" 12 16 24 32 48
-config: maxmem "Memory Size -preserve-config" 256 64="64MB - max length 0:23 for 8 channels @ 44.1kHz" 128="128MB - max length 0:47 for 8 channels @ 44.1kHz" 256="256MB (default) - max length 1:35 for 8 channels @ 44.1kHz" 512="512MB - max length 3:10 for 8 channels @ 44.1kHz" 1024="1GB - max length 6:20 for 8 channels @ 44.1kHz"
+config: maxmem "Memory Size -preserve-config" 256 64="64MB - max length 0:20 for 8 channels @ 44.1kHz (incl. undo)" 128="128MB - max length 0:41 for 8 channels @ 44.1kHz (incl. undo)" 256="256MB (default) - max length 1:24 for 8 channels @ 44.1kHz (incl. undo)" 512="512MB - max length 2:49 for 8 channels @ 44.1kHz (incl. undo)" 1024="1GB - max length 5:38 for 8 channels @ 44.1kHz (incl. undo)"
 
 options: maxmem=<? printf("%d",maxmem*1024*128); ?> no_meter gfx_idle prealloc=* 
 
@@ -82,7 +85,8 @@ slider4:g_slider_click_cnt=0<0,64,1>-Click count/length
 g_nchan = <? printf("%d",nch) ?>;
 g_max_alloc = __memtop(); // JSFX memory available
 g_latchq_len = 1024; // 1024 midi events queueable for latch mode
-g_maxlen = ((g_max_alloc - 4096 - g_latchq_len*3)/g_nchan)|0; // use nearly all of available memory
+// Un buffer extra (del mismo tamano) se reserva para el undo.
+g_maxlen = ((g_max_alloc - 4096 - g_latchq_len*3)/(g_nchan+1))|0; // use nearly all of available memory
 g_infthreshdb = -120;
 g_infthresh = 10^(g_infthreshdb/20);
 g_latchmode=0;
@@ -185,6 +189,11 @@ function setstate(st) instance(fpos_slope, fpos2_slope, rec) local(dt prev)
   // Marca si la grabacion arranca sobre una pista vacia (primera pasada)
   // aunque ya exista otro loop o g_firstrec sea 0. Se usa para el feedback.
   prev = rec[st_state];
+  // Antes de un overdub (grabar sobre pista con contenido), guardar copia
+  // de la pista para poder deshacerlo despues.
+  st == 2 && prev != 2 && rec[st_dirty] > 0 ? (
+    guardar_undo(rec, this.buf, this.idx, rec[st_dirty], prev);
+  );
   st == 2 && prev != 2 ? (
     rec[st_dirty] > 0 ? (
       g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<this.idx));
@@ -256,6 +265,133 @@ function is_chan_selected(idx) (
 function setstate_for_rec(rec, state) (
   rec = (rec-mem_stlist)/st_num;
   <? loop(x=0;nch, printf("rec == %d ? ch%d.setstate(state) :\n",x,x+1); x+=1) ?> 0;
+);
+
+// Guarda una copia del buffer de una pista (y su estado) en el buffer de undo.
+// Un solo nivel global: el siguiente overdub o clear reemplaza la copia.
+function guardar_undo(rec, buf, idx, dirtylen, prevst)
+  global(g_length, g_firstrec, g_undo_buf, g_undo_valid, g_undo_chan,
+         g_undo_len, g_undo_dirty, g_undo_state)
+(
+  g_length > 0 && g_firstrec == 0 ? (
+    memcpy(g_undo_buf, buf, g_length);
+    g_undo_chan = idx;
+    g_undo_len = g_length;
+    g_undo_dirty = dirtylen;
+    g_undo_state = prevst;
+    g_undo_valid = 1;
+  );
+  0;
+);
+
+// Tras editar/restaurar una pista: limpia dirty_top, rev y fuerza redibujado.
+function refrescar_track(idx) local(p)
+(
+  <? loop(x=0;nch, printf("idx == %d ? (ch%d.dirty_top=-1; ch%d.rev_stop();) :\n",x,x+1,x+1); x+=1) ?> 0;
+  p = mem_stlist + idx*st_num;
+  p[st_lastd] = -1;
+  0;
+);
+
+// Busca la pista cuyo boton sel (note3) tiene como nota larga note3+8.
+// Devuelve el indice 0..7 o -1 si no coincide.
+function undo_idx_for_note(m2) local(i p r)
+(
+  r = -1;
+  m2 >= 0 && m2 < 128 ? (
+    p = mem_stlist;
+    i = 0;
+    loop(g_nchan,
+      r < 0 && p[st_note3] < 120 && m2 == p[st_note3] + 8 ? (r = i);
+      p += st_num;
+      i += 1;
+    );
+  );
+  r;
+);
+
+// Borra solo la pista seleccionada (deja las demas). Guarda copia para undo.
+function clear_selected() local(idx rec hay p i)
+  global(g_chan_selected, g_length, g_pos, g_offs, g_firstrec,
+         g_active_mask, g_rec_empty_mask, g_latch_pending_mask)
+(
+  idx = g_chan_selected;
+  idx >= 0 ? (
+    rec = mem_stlist + idx*st_num;
+    (rec[st_dirty] > 0 || rec[st_state] != 0) ? (
+      rec[st_dirty] > 0 ? (
+        guardar_undo(rec, rec[st_buf], idx, rec[st_dirty],
+          rec[st_state] == 1 ? 1 : 0);
+      );
+      rec[st_state] != 0 ? (setstate_for_rec(rec, 0));
+      rec[st_dirty] > 0 ? (memset(rec[st_buf], 0, rec[st_dirty]));
+      rec[st_dirty] = 0;
+      g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<idx));
+      g_latch_pending_mask = g_latch_pending_mask & (-1 - (1<<idx));
+      refrescar_track(idx);
+      g_firstrec == idx + 1 ? (
+        g_firstrec = 0;
+        g_pos = 0;
+        g_offs = 0;
+      );
+      hay = 0;
+      p = mem_stlist;
+      i = 0;
+      loop(g_nchan,
+        p[st_dirty] > 0 || p[st_state] != 0 ? (hay = 1);
+        p += st_num;
+        i += 1;
+      );
+      hay == 0 ? (
+        g_active_mask = 0;
+        g_firstrec = g_pos = g_offs = g_length = 0;
+      );
+    );
+  );
+  0;
+);
+
+// Deshace el ultimo overdub/clear de la pista idx (si el respaldo es de esa pista).
+// Conserva el estado actual (parada/reproduciendo); si estaba grabando,
+// vuelve al estado que tenia antes de grabar.
+function undo_track(idx) local(rec target sl lr desired cur)
+  global(g_length, g_pos, g_offs, g_firstrec, g_undo_buf, g_undo_valid,
+         g_undo_chan, g_undo_len, g_undo_dirty, g_undo_state,
+         g_chan_selected, g_latch_pending_mask, g_rec_empty_mask)
+(
+  g_undo_valid && g_undo_chan == idx && g_undo_len > 0 ? (
+    rec = mem_stlist + idx*st_num;
+    cur = rec[st_state];
+    desired = cur;
+    cur == 2 ? (
+      setstate_for_rec(rec, 0);
+      desired = g_undo_state ? 1 : 0;
+    );
+    target = g_length;
+    target <= 0 ? (target = g_undo_len);
+    target = min(target, g_maxlen);
+    sl = g_undo_len;
+    memcpy(rec[st_buf], g_undo_buf, min(sl, target));
+    target > sl ? (repeatbuf(rec[st_buf], sl, target));
+    g_length <= 0 ? (
+      g_length = sl;
+      g_pos = 0;
+      g_offs = 0;
+      g_firstrec = 0;
+    );
+    target = g_length;
+    rec[st_dirty] = target > sl ? target : min(g_undo_dirty, target);
+    refrescar_track(idx);
+    rec[st_state] != desired ? (setstate_for_rec(rec, desired));
+    lr = get_linked_rec(idx);
+    lr >= 0 && desired != cur ? (setstate_for_rec(lr, desired));
+    g_chan_selected = idx;
+    g_latch_pending_mask = g_latch_pending_mask & (-1 - (1<<idx));
+    g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<idx));
+    g_undo_valid = 0;
+    redraw_channels();
+  );
+  0;
 );
 
 function play_or_stop_all() local(want_state rec)
@@ -526,6 +662,7 @@ function reset() local(lp)
   g_rec_empty_mask=0;
   g_latchq_used=0;
   g_latch_pending_mask=0;
+  g_undo_valid=0;
   #latch_todo = "";
 );
 
@@ -553,7 +690,14 @@ ext_noinit == 0 ? (
   g_latchq_used=0;
   #latch_todo = "";
   
-  mem_gen_sz=20;
+  g_undo_buf = alloc(g_maxlen);
+  g_undo_valid = 0;
+  g_undo_chan = -1;
+  g_undo_len = 0;
+  g_undo_dirty = 0;
+  g_undo_state = 0;
+  
+  mem_gen_sz=21;
   mem_gen_cfg = alloc(mem_gen_sz);
   memset(mem_gen_cfg,128,mem_gen_sz);
 
@@ -577,6 +721,7 @@ ext_noinit == 0 ? (
   cfgp_recsel =    mem_gen_cfg + 17;
   cfgp_playstopsel = mem_gen_cfg + 18;
   (cfgp_latchsel = mem_gen_cfg + 19)[]=0;
+  cfgp_clearsel   = mem_gen_cfg + 20;
 
   // Notas por defecto para la pedalera (canal MIDI 1), editables en la UI.
   // Coinciden con las plantillas S8_1/S8_2 del firmware del Nano.
@@ -586,6 +731,7 @@ ext_noinit == 0 ? (
   cfgp_playall[] = 64;      // play all
   cfgp_recsel[] = 60;       // rec/overdub selected
   cfgp_playstopsel[] = 61;  // play/stop selected
+  cfgp_clearsel[] = 59;     // clear selected (pulsacion larga SW5)
   
   mem_gen_names = alloc(mem_gen_sz);
   memset(mem_gen_names,"",mem_gen_sz);
@@ -600,8 +746,9 @@ ext_noinit == 0 ? (
   mem_gen_names[15] = "rec/play\nselected";
   mem_gen_names[17] = "rec/overdub\nselected";
   mem_gen_names[18] = "play/stop\nselected";
+  mem_gen_names[20] = "clear\nselected";
   
-  mem_gen_order = alloc(11);
+  mem_gen_order = alloc(12);
   mem_gen_order[0]=1;
   mem_gen_order[1]=2;
   mem_gen_order[2]=3;
@@ -610,9 +757,10 @@ ext_noinit == 0 ? (
   mem_gen_order[5]=15;
   mem_gen_order[6]=17;
   mem_gen_order[7]=18;
-  mem_gen_order[8]=7;
-  mem_gen_order[9]=0;
-  mem_gen_order[10]=-1; // end marker
+  mem_gen_order[8]=20;
+  mem_gen_order[9]=7;
+  mem_gen_order[10]=0;
+  mem_gen_order[11]=-1; // end marker
   
   mem_stlist = alloc(g_nchan * st_num);
 
@@ -997,16 +1145,31 @@ while (sidx == nextmsg_offs)
       chan_onmsg(nextmsg_1,nextmsg_2,nextmsg_3);    
     );
     
-    nextmsg_2 == cfgp_reset[]        ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "r")) :
-    (nextmsg_2 == cfgp_halve[] && latchSelActivo()) ? encolarHalfLatch() :
-    (nextmsg_2 == cfgp_double[] && latchSelActivo()) ? encolarDoubleLatch() :
-    nextmsg_2 == cfgp_halve[]        ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "h")) :
-    nextmsg_2 == cfgp_double[]       ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "d")) :
-    nextmsg_2 == cfgp_double_norep[] ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "D")) :
-    nextmsg_2 == cfgp_export[]       ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "e")) :
-    nextmsg_2 == cfgp_xfade[]        ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "x"));
+    // Acciones globales/und/clear: solo con Note On (o CC/PC convertidos a
+    // 0x90 con valor distinto de 0). Evita dispararlas dos veces al recibir
+    // el Note Off de la misma nota.
+    (nextmsg_1 == 0x90 && nextmsg_3 != 0) ? (
+      // Undo por pista (pulsacion larga en el sel de cada loop): va al hilo
+      // de UI, igual que clear selected y kill.
+      r = undo_idx_for_note(nextmsg_2);
+      r >= 0 ? (
+        strlen(#mainthread_todo)<100 ? (
+          sprintf(#mt_add, "%d", r);
+          strcat(#mainthread_todo, #mt_add);
+        );
+      ) :
+      nextmsg_2 == cfgp_clearsel[]    ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "c")) :
+      nextmsg_2 == cfgp_reset[]        ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "r")) :
+      (nextmsg_2 == cfgp_halve[] && latchSelActivo()) ? encolarHalfLatch() :
+      (nextmsg_2 == cfgp_double[] && latchSelActivo()) ? encolarDoubleLatch() :
+      nextmsg_2 == cfgp_halve[]        ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "h")) :
+      nextmsg_2 == cfgp_double[]       ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "d")) :
+      nextmsg_2 == cfgp_double_norep[] ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "D")) :
+      nextmsg_2 == cfgp_export[]       ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "e")) :
+      nextmsg_2 == cfgp_xfade[]        ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "x"));
+    );
       
-    nextmsg_2 < 1024 ? g_lastmsg = nextmsg_2;
+    nextmsg_2 < 1024 ? (g_lastmsg = nextmsg_2);
   );
   nextmsg_offs=-1;
   midirecv(nextmsg_offs,nextmsg_1,nextmsg_2,nextmsg_3) ? midisend(nextmsg_offs,nextmsg_1,nextmsg_2,nextmsg_3);  
@@ -1317,6 +1480,7 @@ function load_file(filename, channel) local(fh nch sr len rec rec2 buf buf2 v i)
 (
   rec = mem_stlist + st_num * channel;
   buf = rec[st_buf];
+  g_undo_chan == channel ? (g_undo_valid = 0);
 
   rec2 = (channel & 1) == 0 ? get_linked_rec(channel) : -1;
   buf2 = rec2 >= 0 ? rec2[st_buf] : -1;
@@ -1540,10 +1704,10 @@ function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
   );
 
 
-  // Botones globales: 10 acciones en 5 columnas x 2 filas (mas compactos).
-  rowsize = 5;
+  // Botones globales: 11 acciones en 6 columnas x 2 filas.
+  rowsize = 6;
   col = 0;
-  w = (gfx_w - ixpos - gap*4) / 5;
+  w = (gfx_w - ixpos - gap*5) / 6;
   h = gh;
   t=0;
   ypos <= gfx_h - 24 - h ? while ((i=mem_gen_order[t])>=0)
@@ -1558,6 +1722,7 @@ function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
       i == 15 ? gfx_set(0.9, 0.7, 0.0) :
       i == 17 ? gfx_set(0.8, 0.3, 0.0) :
       i == 18 ? gfx_set(0.0, 0.5, 0.8) :
+      i == 20 ? gfx_set(0.6, 0.3, 0.0) :
                 gfx_set(0.5, 0.0, 0.0);
 
       draw_button(xpos,ypos,w,h,0);
@@ -1584,6 +1749,7 @@ function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
 
     !(last_mouse_cap&1) && (mouse_cap&1) && mouse_in(xpos,ypos,w,h) ? (
       i == cfgp_reset        ? strcat(#mainthread_todo, "r") :
+      i == cfgp_clearsel     ? strcat(#mainthread_todo, "c") :
       i == cfgp_halve && latchSelActivo() ? encolarHalfLatch() :
       i == cfgp_double && latchSelActivo() ? encolarDoubleLatch() :
       i == cfgp_halve        ? strcat(#mainthread_todo, "h") :
@@ -1921,6 +2087,8 @@ strlen(#mainthread_todo) > 0 ? (
   strcpy_substr(#mainthread_todo,#mainthread_todo,1);
 
   mtc == 'r' ? reset() :
+  mtc == 'c' ? clear_selected() :
+  mtc >= '0' && mtc <= '7' ? undo_track(mtc - '0') :
   mtc == 'h' ? adjustsizes(0.5,1) :
   mtc == 'd' ? adjustsizes(2,1) :
   mtc == 'D' ? adjustsizes(2,0) :

@@ -3,9 +3,13 @@
 
 // Notas por defecto de las plantillas S8 (canal MIDI 1), indexadas por SW1..SW8.
 // Fila 0 = slot 7 = S8_2 (loops 5..8). Fila 1 = slot 8 = S8_1 (loops 1..4).
-// SW4 y SW8 usan la nota corta y la larga es nota_corta + 1:
-//   62 = double, 63 = halve; 64 = play all, 65 = kill.
-// El resto: 60 = rec/overdub selected, 61 = play/stop selected,
+// Pulsacion corta / larga (600 ms):
+//   SW2, SW3, SW6, SW7: sel del loop / undo de esa pista (nota corta + 8:
+//     66..69 -> 74..77 en S8_1; 70..73 -> 78..81 en S8_2).
+//   SW4: 62 = double / 63 = halve (nota corta + 1).
+//   SW5: 61 = play/stop selected / 59 = clear selected (nota corta - 2).
+//   SW8: 64 = play all / 65 = kill (nota corta + 1).
+// El resto: 60 = rec/overdub selected,
 //   S8_2: 70..73 = sel loops 5..8; S8_1: 66..69 = sel loops 1..4.
 const uint8_t S8_DEFAULT_NOTES[2][8] PROGMEM = {
   {60, 70, 71, 62, 61, 72, 73, 64}, // slot 7: S8_2 (loops 5..8)

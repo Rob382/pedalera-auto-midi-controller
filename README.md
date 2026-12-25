@@ -24,25 +24,29 @@ El firmware conserva los dos modos en el mismo sketch:
 
 #### Mapa por defecto de las plantillas S8 (canal MIDI 1)
 
-Los valores por defecto se cargan en la EEPROM al pasar al mapa v3 y se pueden editar manualmente desde el menú MIDI. Todas las acciones son `NOTE` (Note On con velocidad 94 al pulsar, Note Off al soltar).
+Los valores por defecto se cargan en la EEPROM al pasar al mapa v3 y se pueden editar manualmente desde el menú MIDI. Todas las acciones son `NOTE` (velocidad 94). En SW2–SW8 la pulsación corta se envía al soltar antes de 600 ms (Note On + Note Off); la larga se envía al alcanzar los 600 ms mantenidos y su Note Off al soltar.
 
-| Botón | Nota | `S8 1` (slot 8, loops 1–4) | `S8 2` (slot 7, loops 5–8) |
-|---|---:|---|---|
-| SW1 | 60 | rec/overdub selected | rec/overdub selected |
-| SW2 | 66 / 70 | sel loop 1 | sel loop 5 |
-| SW3 | 67 / 71 | sel loop 2 | sel loop 6 |
-| SW4 corto (< 600 ms) | 62 | double | double |
-| SW4 largo (≥ 600 ms) | 63 | halve | halve |
-| SW5 | 61 | play/stop selected | play/stop selected |
-| SW6 | 68 / 72 | sel loop 3 | sel loop 7 |
-| SW7 | 69 / 73 | sel loop 4 | sel loop 8 |
-| SW8 corto (< 600 ms) | 64 | play all | play all |
-| SW8 largo (≥ 600 ms) | 65 | kill | kill |
+| Botón | Nota corta `S8 1` / `S8 2` | Acción corta | Nota larga (≥ 600 ms) `S8 1` / `S8 2` | Acción larga |
+|---|---|---|---|---|
+| SW1 | 60 / 60 | rec/overdub selected | — | — |
+| SW2 | 66 / 70 | sel loop 1 / sel loop 5 | 74 / 78 | undo loop 1 / undo loop 5 |
+| SW3 | 67 / 71 | sel loop 2 / sel loop 6 | 75 / 79 | undo loop 2 / undo loop 6 |
+| SW4 | 62 / 62 | double | 63 / 63 | halve |
+| SW5 | 61 / 61 | play/stop selected | 59 / 59 | clear selected |
+| SW6 | 68 / 72 | sel loop 3 / sel loop 7 | 76 / 80 | undo loop 3 / undo loop 7 |
+| SW7 | 69 / 73 | sel loop 4 / sel loop 8 | 77 / 81 | undo loop 4 / undo loop 8 |
+| SW8 | 64 / 64 | play all | 65 / 65 | kill |
 
-- **Convención de pulsación larga:** en SW4 y SW8 la nota larga es siempre `nota_corta + 1`. La nota corta se envía al soltar antes de 600 ms; la nota larga se envía al alcanzar los 600 ms mantenidos y su Note Off al soltar.
-- `sel` conserva el comportamiento original de Super8: pulsar la pista ya seleccionada la deselecciona (queda ninguna seleccionada y `LoP-`). Sin pista seleccionada, `rec/overdub selected` y `play/stop selected` no hacen nada.
-- Si se cambian notas desde el menú MIDI, hay que cambiar también el mapeo de controles en `super8_fb` (clic derecho en cada control del plugin) para que coincidan. Si en SW4 o SW8 se cambia la nota corta, la larga sigue siendo `nota_corta + 1`.
-- Las plantillas S8 tienen prioridad sobre el comportamiento genérico de `command`: con `command = NOTE`, SW4 y SW8 usan corto/largo; si se cambia el comando a `CC` o `Toggle CC`, se comportan como botones MIDI normales.
+- **Pulsación corta / larga por botón en S8:**
+  - **SW2, SW3, SW6, SW7 (sel de cada loop):** corta = `sel` de ese loop; larga = `undo` de esa pista. La nota larga es `nota_corta + 8` (66…69 → 74…77 en `S8 1`; 70…73 → 78…81 en `S8 2`).
+  - **SW4:** corta = `double` (62); larga = `halve` (63), `nota_corta + 1`.
+  - **SW5:** corta = `play/stop selected` (61); larga = `clear selected` (59), `nota_corta - 2`.
+  - **SW8:** corta = `play all` (64); larga = `kill` (65), `nota_corta + 1`.
+- `sel` conserva el comportamiento original de Super8: pulsar la pista ya seleccionada la deselecciona (queda ninguna seleccionada y `LoP-`). Sin pista seleccionada, `rec/overdub selected`, `play/stop selected` y `clear selected` no hacen nada. La pulsación larga en un `sel` no cambia la selección: deshace esa pista si es la que tiene el último respaldo de undo.
+- `clear selected` borra solo la pista seleccionada (deja las demás y la longitud global); si era el único loop con contenido, reinicia longitud y posición.
+- **Undo:** antes de un overdub sobre una pista con contenido o de un `clear selected`, `super8_fb` guarda una copia de esa pista. La pulsación larga en el `sel` de esa pista restaura la copia (contenido y estado de antes) y consume el respaldo. Es undo de **un nivel global**: el siguiente overdub/clear en cualquier pista reemplaza el respaldo anterior. Para reservar ese buffer extra, la duración máxima por pista se reduce ~11 % (con 256 MB pasa de ~1:35 a ~1:24).
+- Si se cambian notas desde el menú MIDI, hay que cambiar también el mapeo de controles en `super8_fb` (clic derecho en cada control del plugin) para que coincidan. Si se cambia la nota de `sel`, el undo largo sigue siendo esa nota + 8 (el plugin lo calcula como `note3 + 8`). Si se cambia la nota corta de SW4/SW8/SW5, la larga sigue siendo `+1`, `+1` o `-2` respectivamente.
+- Las plantillas S8 tienen prioridad sobre el comportamiento genérico de `command`: con `command = NOTE`, SW2–SW8 usan corto/largo; si se cambia el comando a `CC` o `Toggle CC`, se comportan como botones MIDI normales.
 - La acción original `rec/play selected` se conserva en `super8_fb`, pero por defecto queda sin nota asignada (`OFF`).
 
 #### Configurar un botón MIDI (nota/CC y función)
@@ -131,20 +135,22 @@ También se guarda una copia versionada en `reaper/super8_fb` del repositorio. C
 
 Cambios respecto de Super8 original:
 
-- Dos acciones globales nuevas:
+- Acciones globales nuevas:
   - `rec/overdub selected` (nota por defecto **60**): envía `rec/overdub` (`note1`) a la pista seleccionada.
   - `play/stop selected` (nota por defecto **61**): envía `play/stop` (`note2`) a la pista seleccionada.
+  - `clear selected` (nota por defecto **59**): borra solo la pista seleccionada. Si hay contenido en esa pista, antes guarda copia para poder deshacerlo.
+- Undo por pista (nota por defecto **note3 + 8**, es decir 74…81): restaura el último overdub o `clear selected` de esa pista. Usa un único buffer de respaldo global (un nivel): se reemplaza con el siguiente overdub o clear en cualquier pista. Reduce ~11 % la duración máxima por pista.
 - Notas por defecto orientadas a la pedalera:
-  - Globales: kill **65**, halve **63**, double **62**, play all **64**, rec/overdub selected **60**, play/stop selected **61**.
-  - Selección de pista (`note3`): pistas 1…8 → notas **66…73**. Así `S8 1` usa 66…69 (loops 1–4) y `S8 2` usa 70…73 (loops 5–8).
+  - Globales: kill **65**, halve **63**, double **62**, play all **64**, rec/overdub selected **60**, play/stop selected **61**, clear selected **59**.
+  - Selección de pista (`note3`): pistas 1…8 → notas **66…73**. Así `S8 1` usa 66…69 (loops 1–4) y `S8 2` usa 70…73 (loops 5–8). El undo de cada pista se dispara con `note3 + 8` (74…81).
   - Se mantiene `rec/play selected` original; queda en `OFF` por defecto.
 - Feedback CC por **canal MIDI 16** (status `0xBF`) hacia el Nano, emitido solo cuando cambia el estado:
   - **CC 100:** pista seleccionada; `0` = ninguna, `1…8` = pista.
   - **CC 101:** estado; `0` = parada vacía, `1` = parada con contenido, `2` = reproduciendo, `3` = grabación inicial en pista vacía (primera pasada, fije o no la longitud), `4` = overdub (grabar sobre una pista que ya tiene contenido).
-- UI compacta con fuente Arial 16 (`@gfx 630 620`): barra superior en dos filas (24 px cada una), barra de posición en `y=48`, cajas de parámetros de 38×40 px, loops 4 columnas × 2 filas y botones globales de colores en 5 columnas × 2 filas (90 px de alto).
+- UI compacta con fuente Arial 16 (`@gfx 630 620`): barra superior en dos filas (24 px cada una), barra de posición en `y=48`, cajas de parámetros de 38×40 px, loops 4 columnas × 2 filas y 11 botones globales de colores en 6 columnas × 2 filas (90 px de alto), incluido `clear selected`.
 - Modos de latch en la segunda fila de la barra superior:
   - **`latch all`**: latch clásico; encola todos los Note On hasta el siguiente ciclo del loop.
-  - **`latch sel`**: latch selectivo; solo encola hasta el siguiente ciclo las acciones de transporte (`rec/overdub selected`, `play/stop selected`, `rec/play selected`, notas directas `note1`/`note2` de cada pista, `play all`/stop all y `half`/`double`). La selección (`sel`), reverse, `kill` y `x-fade` son inmediatos. La selección se refleja al instante en la UI, en `LoPx`/`LoP-` y en los LEDs del Nano.
+  - **`latch sel`**: latch selectivo; solo encola hasta el siguiente ciclo las acciones de transporte (`rec/overdub selected`, `play/stop selected`, `rec/play selected`, notas directas `note1`/`note2` de cada pista, `play all`/stop all y `half`/`double`). La selección (`sel`), reverse, `kill`, `clear selected` y `undo` son inmediatos. La selección se refleja al instante en la UI, en `LoPx`/`LoP-` y en los LEDs del Nano.
   - Son modos excluyentes: activar uno apaga el otro. Se guardan en la configuración del plugin.
   - En `latch sel`, la pista destino de `rec/overdub selected`, `play/stop selected` y `rec/play selected` se resuelve en el momento de pulsar (no al llegar el latch), así que se puede hacer `sel` + acción para varios loops antes del siguiente compás y ejecutarlos todos juntos.
   - Los loops con una acción encolada muestran un **recuadro amarillo parpadeante** hasta que se ejecuta en el siguiente compás. Para `play all`/stop all y `half`/`double` encolados se marcan los loops con contenido. Al llegar el latch se ejecutan las acciones y el recuadro vuelve a la normalidad.

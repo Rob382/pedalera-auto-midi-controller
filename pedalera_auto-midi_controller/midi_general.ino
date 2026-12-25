@@ -15,24 +15,34 @@ bool esPlantillaS8() {
   return midiplantilla >= 7;
 }
 
-// Estado de pulsacion para SW4 (double/halve) y SW8 (play all/kill) en S8.
-// La nota corta se envia al soltar antes del umbral; la larga (nota+1) se envia
-// al alcanzar el umbral y su Note Off al soltar.
+// Estado de pulsacion larga en plantillas S8 (botones 0..7 = SW1..SW8).
+// La nota corta se envia al soltar antes del umbral; la larga se envia al
+// alcanzar el umbral y su Note Off al soltar.
+//   SW2, SW3, SW6, SW7 (sel de cada loop): corta = sel, larga = corta + 8 (undo de esa pista).
+//   SW4: corta = double, larga = corta + 1 (halve).
+//   SW5: corta = play/stop selected, larga = corta - 2 (clear selected).
+//   SW8: corta = play all, larga = corta + 1 (kill).
 static const unsigned long S8_LONG_PRESS_MS = 600;
-static unsigned long s8PressStart[2] = {0, 0};
-static bool s8PressActive[2] = {false, false};
-static bool s8LongSent[2] = {false, false};
-static byte s8LongNote[2] = {0, 0};
-static byte s8LongChannel[2] = {0, 0};
+static unsigned long s8PressStart[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+static bool s8PressActive[8] = {false, false, false, false, false, false, false, false};
+static bool s8LongSent[8] = {false, false, false, false, false, false, false, false};
+static byte s8LongNote[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+static byte s8LongChannel[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-byte indiceBotonDualS8(int i) {
-  if (i == 3) return 0; // SW4
-  if (i == 7) return 1; // SW8
-  return 255;
+// SW2..SW8 tienen accion corta/larga en las plantillas S8.
+bool esBotonDualS8(int i) {
+  return i >= 1 && i <= 7;
+}
+
+// Nota larga segun el boton; 255 si no aplica o se saldria del rango MIDI.
+byte notaPulsacionLargaS8(int i, byte nota) {
+  if (i == 3 || i == 7) return (nota < 127) ? nota + 1 : 255; // SW4 halve, SW8 kill
+  if (i == 4) return (nota >= 2) ? nota - 2 : 255;            // SW5 clear selected
+  return (nota <= 119) ? nota + 8 : 255;                      // sel: undo de esa pista
 }
 
 void resetS8LongPress() {
-  for (byte k = 0; k < 2; k++) {
+  for (byte k = 0; k < 8; k++) {
     if (s8PressActive[k] && s8LongSent[k]) {
       MIDI.sendNoteOff(s8LongNote[k], 0, s8LongChannel[k]);
     }
@@ -50,46 +60,46 @@ void updateButtons() {
   // Cycle through Button array
   for (int i = 0; i < NUMBER_BUTTONS; i = i + 1) {
     byte message = BUTTONS[i]->getValue();
-    byte dualIdx = indiceBotonDualS8(i);
-    bool botonDualS8 = plantillaS8 && (dualIdx != 255) && (command[plantillaIdx][i] == 0);
+    bool botonDualS8 = plantillaS8 && esBotonDualS8(i) && (command[plantillaIdx][i] == 0);
 
     if (botonDualS8) {
       byte nota = note[plantillaIdx][i];
+      byte notaLarga = notaPulsacionLargaS8(i, nota);
       if (alt == false) {
         // Pulsacion: solo se registra el inicio para decidir corto/largo.
         if (message == 0) {
-          s8PressStart[dualIdx] = millis();
-          s8PressActive[dualIdx] = true;
-          s8LongSent[dualIdx] = false;
+          s8PressStart[i] = millis();
+          s8PressActive[i] = true;
+          s8LongSent[i] = false;
         }
         // Mientras sigue pulsado: al cruzar el umbral se envia la nota larga.
-        if (s8PressActive[dualIdx] && !s8LongSent[dualIdx]) {
-          if ((millis() - s8PressStart[dualIdx] >= S8_LONG_PRESS_MS) && (nota < 127)) {
-            s8LongSent[dualIdx] = true;
-            s8LongNote[dualIdx] = nota + 1;
-            s8LongChannel[dualIdx] = midichannel;
-            MIDI.sendNoteOn(nota + 1, 94, midichannel);
+        if (s8PressActive[i] && !s8LongSent[i]) {
+          if ((millis() - s8PressStart[i] >= S8_LONG_PRESS_MS) && (notaLarga != 255)) {
+            s8LongSent[i] = true;
+            s8LongNote[i] = notaLarga;
+            s8LongChannel[i] = midichannel;
+            MIDI.sendNoteOn(notaLarga, 94, midichannel);
           }
         }
         // Al soltar: si fue largo se apaga la larga; si fue corto se envia la corta.
-        if (message == 1 && s8PressActive[dualIdx]) {
-          if (s8LongSent[dualIdx]) {
-            MIDI.sendNoteOff(s8LongNote[dualIdx], 0, s8LongChannel[dualIdx]);
+        if (message == 1 && s8PressActive[i]) {
+          if (s8LongSent[i]) {
+            MIDI.sendNoteOff(s8LongNote[i], 0, s8LongChannel[i]);
           } else {
             MIDI.sendNoteOn(nota, 94, midichannel);
             MIDI.sendNoteOff(nota, 0, midichannel);
           }
-          s8PressActive[dualIdx] = false;
-          s8LongSent[dualIdx] = false;
+          s8PressActive[i] = false;
+          s8LongSent[i] = false;
         }
       } else {
         // Con ALT no se envia MIDI: se cancela cualquier pulsacion pendiente.
-        if (s8PressActive[dualIdx]) {
-          if (s8LongSent[dualIdx]) {
-            MIDI.sendNoteOff(s8LongNote[dualIdx], 0, s8LongChannel[dualIdx]);
+        if (s8PressActive[i]) {
+          if (s8LongSent[i]) {
+            MIDI.sendNoteOff(s8LongNote[i], 0, s8LongChannel[i]);
           }
-          s8PressActive[dualIdx] = false;
-          s8LongSent[dualIdx] = false;
+          s8PressActive[i] = false;
+          s8LongSent[i] = false;
         }
       }
     } else {
