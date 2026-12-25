@@ -42,8 +42,9 @@ desc:Super8 FB - Super8 con feedback para pedalera (basado en Super8 de Cockos)
 //   setting the tempo accordingly. (!) This uses a new undocumented (except for this) JSFX API...
 // - kill (click) -- delete ALL!
 // - clear selected: borra solo la pista seleccionada (deja las demas).
-// - undo por pista (nota de seleccion de pista + 8): restaura la pista del
-//   ultimo overdub o clear (un nivel global, con un buffer de respaldo).
+// - undo/redo por pista (nota de seleccion de pista + 8): alterna entre el
+//   estado actual y el anterior del ultimo overdub o clear de esa pista
+//   (un nivel global, con un buffer de respaldo que se intercambia).
 
 // top menu items:
 // - sync: off: classic freeform mode.
@@ -85,8 +86,9 @@ slider4:g_slider_click_cnt=0<0,64,1>-Click count/length
 g_nchan = <? printf("%d",nch) ?>;
 g_max_alloc = __memtop(); // JSFX memory available
 g_latchq_len = 1024; // 1024 midi events queueable for latch mode
-// Un buffer extra (del mismo tamano) se reserva para el undo.
-g_maxlen = ((g_max_alloc - 4096 - g_latchq_len*3)/(g_nchan+1))|0; // use nearly all of available memory
+// Un buffer extra (del mismo tamano) se reserva para el undo/redo.
+g_swap_len = 8192; // bloque temporal para intercambiar pista y respaldo
+g_maxlen = ((g_max_alloc - 4096 - g_latchq_len*3 - g_swap_len)/(g_nchan+1))|0; // use nearly all of available memory
 g_infthreshdb = -120;
 g_infthresh = 10^(g_infthreshdb/20);
 g_latchmode=0;
@@ -481,6 +483,19 @@ function repeatbuf(buf,osz, nsz) local(p,s)
   ); 
 );
 
+// Intercambia n muestras entre dos buffers usando el bloque temporal.
+function intercambiar_bufs(pa, pb, n) local(i, s)
+(
+  i = 0;
+  while (i < n) (
+    s = min(g_swap_len, n - i);
+    memcpy(g_swap_buf, pa + i, s);
+    memcpy(pa + i, pb + i, s);
+    memcpy(pb + i, g_swap_buf, s);
+    i += s;
+  );
+);
+
 function xfadebuf(buf, osz, nsz) local(fsz,s,ds)
 (
   fsz = (0.001*cfgp_fade[]*srate)|0;
@@ -619,33 +634,70 @@ function clear_selected() local(idx rec hay p i)
   0;
 );
 
-// Deshace el ultimo overdub/clear de la pista idx (si el respaldo es de esa pista).
+// Undo/redo de la pista idx: intercambia el estado actual con el respaldo.
+// El primer pulso deshace el ultimo overdub/clear de esa pista; el siguiente
+// rehace; y asi alterna mientras el respaldo siga siendo de esa pista.
 // Conserva el estado actual (parada/reproduciendo); si estaba grabando,
 // vuelve al estado que tenia antes de grabar.
-function undo_track(idx) local(rec target sl lr desired cur)
+function undo_track(idx) local(rec target lr desired cur wasrec blen bdirty bstate alen adirty astate sw hay p i)
 (
-  g_undo_valid && g_undo_chan == idx && g_undo_len > 0 ? (
+  g_undo_valid && g_undo_chan == idx ? (
     rec = mem_stlist + idx*st_num;
     cur = rec[st_state];
-    desired = cur;
-    cur == 2 ? (
+    wasrec = cur == 2;
+    wasrec ? (
       setstate_for_rec(rec, 0);
-      desired = g_undo_state ? 1 : 0;
+      g_firstrec == idx + 1 ? (
+        g_firstrec = 0;
+        g_pos = 0;
+        g_offs = 0;
+      );
     );
+    cur = rec[st_state];
+
+    // Datos del estado actual, que pasaran a ser el respaldo (redo).
+    alen = max(g_length, 0);
+    adirty = rec[st_dirty];
+    astate = cur;
+
+    // Datos del respaldo que se va a restaurar (undo o redo).
+    blen = g_undo_len;
+    bdirty = g_undo_dirty;
+    bstate = g_undo_state;
+
+    // Intercambiar contenido actual y respaldo.
+    sw = min(g_maxlen, max(alen, blen));
+    sw > 0 ? intercambiar_bufs(rec[st_buf], g_undo_buf, sw);
+
+    // El estado actual queda guardado como respaldo para el siguiente pulso.
+    g_undo_chan = idx;
+    g_undo_len = alen;
+    g_undo_dirty = adirty;
+    g_undo_state = astate;
+    g_undo_valid = 1;
+
     target = g_length;
-    target <= 0 ? (target = g_undo_len);
-    target = min(target, g_maxlen);
-    sl = g_undo_len;
-    memcpy(rec[st_buf], g_undo_buf, min(sl, target));
-    target > sl ? (repeatbuf(rec[st_buf], sl, target));
-    g_length <= 0 ? (
-      g_length = sl;
-      g_pos = 0;
-      g_offs = 0;
-      g_firstrec = 0;
+    bdirty > 0 ? (
+      target <= 0 ? (target = blen);
+      target = min(target, g_maxlen);
+      target > blen ? repeatbuf(rec[st_buf], blen, target);
+      g_length <= 0 ? (
+        g_length = blen;
+        g_pos = 0;
+        g_offs = 0;
+        g_firstrec = 0;
+      );
+      target = g_length;
+      rec[st_dirty] = target > blen ? target : min(bdirty, target);
+      desired = wasrec ? (bstate ? 1 : 0) : cur;
+    ) : (
+      // Respaldo vacio (redo de un clear selected): limpiar la pista.
+      target <= 0 ? (target = blen);
+      target = min(target, g_maxlen);
+      rec[st_dirty] = 0;
+      target > 0 ? memset(rec[st_buf], 0, target);
+      desired = 0;
     );
-    target = g_length;
-    rec[st_dirty] = target > sl ? target : min(g_undo_dirty, target);
     refrescar_track(idx);
     rec[st_state] != desired ? (setstate_for_rec(rec, desired));
     lr = get_linked_rec(idx);
@@ -653,7 +705,21 @@ function undo_track(idx) local(rec target sl lr desired cur)
     g_chan_selected = idx;
     g_latch_pending_mask = g_latch_pending_mask & (-1 - (1<<idx));
     g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<idx));
-    g_undo_valid = 0;
+    // Si quedo vacia y no hay nada mas, reiniciar loop global (como clear).
+    bdirty <= 0 ? (
+      hay = 0;
+      p = mem_stlist;
+      i = 0;
+      loop(g_nchan,
+        p[st_dirty] > 0 || p[st_state] != 0 ? (hay = 1);
+        p += st_num;
+        i += 1;
+      );
+      hay == 0 ? (
+        g_active_mask = 0;
+        g_firstrec = g_pos = g_offs = g_length = 0;
+      );
+    );
     redraw_channels();
   );
   0;
@@ -723,6 +789,7 @@ ext_noinit == 0 ? (
   #latch_todo = "";
   
   g_undo_buf = alloc(g_maxlen);
+  g_swap_buf = alloc(g_swap_len);
   g_undo_valid = 0;
   g_undo_chan = -1;
   g_undo_len = 0;
