@@ -44,7 +44,10 @@ Los valores por defecto se cargan en la EEPROM al pasar al mapa v3 y se pueden e
   - **SW8:** corta = `play all` (64); larga = `kill` (65), `nota_corta + 1`.
 - `sel` conserva el comportamiento original de Super8: pulsar la pista ya seleccionada la deselecciona (queda ninguna seleccionada y `LoP-`). Sin pista seleccionada, `rec/overdub selected`, `play/stop selected` y `clear selected` no hacen nada. La pulsación larga en un `sel` no cambia la selección: deshace o rehace esa pista si es la que tiene el último respaldo.
 - `clear selected` borra solo la pista seleccionada (deja las demás y la longitud global); si era el único loop con contenido, reinicia longitud y posición.
-- **Undo/redo:** antes de un overdub sobre una pista con contenido o de un `clear selected`, `super8_fb` guarda una copia de esa pista. La pulsación larga en el `sel` de esa pista restaura la copia y guarda el estado actual como nuevo respaldo: la siguiente pulsación larga rehace el cambio, y así alterna indefinidamente mientras el respaldo siga siendo de esa pista. Es de **un nivel global**: el siguiente overdub/clear en cualquier pista reemplaza el respaldo anterior (y reinicia el ciclo undo/redo para ese nuevo cambio). Para reservar ese buffer extra, la duración máxima por pista se reduce ~11 % (con 256 MB pasa de ~1:35 a ~1:24).
+- **Undo/redo:** antes de un overdub sobre una pista con contenido o de un `clear selected`, `super8_fb` guarda una copia de esa pista. La pulsación larga en el `sel` de esa pista restaura la copia y guarda el estado actual como nuevo respaldo: la siguiente pulsación larga rehace el cambio, y así alterna indefinidamente mientras el respaldo siga siendo de esa pista. Es de **un nivel global**: el siguiente overdub o `clear selected` sobre una pista con contenido (en cualquier pista) reemplaza el respaldo anterior y reinicia el ciclo undo/redo para ese nuevo cambio.
+  - Cambiar de pista seleccionada, pulsar `sel`, play/stop, `double`/`halve`, etc. **no** reemplaza el respaldo: la pulsación larga en el `sel` de la pista respaldada lo deshace/rehace; en el `sel` de otra pista no hace nada y el respaldo sigue disponible. Si cambia la longitud del loop con `double`/`halve`, el respaldo se adapta (se repite o recorta) al deshacer/rehacer.
+  - Grabar un loop nuevo desde vacío en otra pista **no** reemplaza el respaldo (no es sobre pista con contenido); un `clear selected` sobre una pista vacía tampoco. `kill`/reset invalida el respaldo, y cargar un archivo en la pista respaldada también.
+  - Para reservar el buffer extra de undo/redo, la duración máxima por pista se reduce ~11 % (ver [Memoria y duración máxima](#memoria-y-duración-máxima)).
 - Si se cambian notas desde el menú MIDI, hay que cambiar también el mapeo de controles en `super8_fb` (clic derecho en cada control del plugin) para que coincidan. Si se cambia la nota de `sel`, el undo largo sigue siendo esa nota + 8 (el plugin lo calcula como `note3 + 8`). Si se cambia la nota corta de SW4/SW8/SW5, la larga sigue siendo `+1`, `+1` o `-2` respectivamente.
 - Las plantillas S8 tienen prioridad sobre el comportamiento genérico de `command`: con `command = NOTE`, SW2–SW8 usan corto/largo; si se cambia el comando a `CC` o `Toggle CC`, se comportan como botones MIDI normales.
 - La acción original `rec/play selected` se conserva en `super8_fb`, pero por defecto queda sin nota asignada (`OFF`).
@@ -154,6 +157,22 @@ Cambios respecto de Super8 original:
   - Son modos excluyentes: activar uno apaga el otro. Se guardan en la configuración del plugin.
   - En `latch sel`, la pista destino de `rec/overdub selected`, `play/stop selected` y `rec/play selected` se resuelve en el momento de pulsar (no al llegar el latch), así que se puede hacer `sel` + acción para varios loops antes del siguiente compás y ejecutarlos todos juntos.
   - Los loops con una acción encolada muestran un **recuadro amarillo parpadeante** hasta que se ejecuta en el siguiente compás. Para `play all`/stop all y `half`/`double` encolados se marcan los loops con contenido. Al llegar el latch se ejecutan las acciones y el recuadro vuelve a la normalidad.
+
+### Memoria y duración máxima
+
+`super8_fb` reserva 8 buffers de pista más 1 buffer de respaldo para undo/redo; por eso la duración máxima por loop es ~11 % menor que en el Super8 original. El tamaño se elige en la configuración del plugin (`config: maxmem`: 64, 128, 256, 512 o 1024 MB; por defecto **256 MB**). A 44,1 kHz y 8 pistas:
+
+| Memoria | Muestras máx. del loop | Duración máx. por loop/pista | 8 pistas llenas | 16 compases 4/4 caben desde |
+|---:|---:|---:|---:|---:|
+| 64 MB | 930.360 | 0:21,1 | ~2:49 | 182 BPM |
+| 128 MB | 1.862.428 | 0:42,2 | ~5:38 | 91 BPM |
+| **256 MB** | **3.726.563** | **1:24,5** | **~11:16** | **45,4 BPM** |
+| 512 MB | 7.454.833 | 2:49,0 | ~22:32 | 22,7 BPM |
+| 1024 MB | 14.911.374 | 5:38,1 | ~45:04 | 11,4 BPM |
+
+- **La memoria no afecta a la latencia:** `maxmem` solo reserva RAM para los buffers; el procesado de audio y MIDI es el mismo y no añade retardo. La contrapartida de subirlo es que el plugin ocupa más RAM (≈256 MB con el valor por defecto).
+- La duración máxima es solo un **tope**: la duración real del loop la fijan la primera grabación o la sincronización (`sync`/click count). Para loops de 8–16 compases en 4/4, 256 MB cubre 16 compases hasta ~45 BPM; 128 MB hasta ~91 BPM; 64 MB hasta ~182 BPM. 512 MB o 1 GB solo hacen falta para loops muy lentos o muy largos.
+- Fórmula en 4/4: 16 compases duran `3840 / BPM` segundos; 8 compases, `1920 / BPM` segundos.
 
 > Los valores por defecto se aplican a instancias nuevas de `super8_fb`. Si un proyecto ya tenía guardado el estado del plugin (Super8 guarda el mapeo en el proyecto), hay que reemplazar el FX por una instancia nueva de `super8_fb` o ajustar las notas con clic derecho. El plugin `super8` original no se reemplaza automáticamente.
 
@@ -310,7 +329,7 @@ Librerías necesarias:
 - `EEPROM` (incluida en el core AVR)
 - `Controller.h` / `Controller.cpp` (incluidos en la carpeta del sketch)
 
-Última compilación verificada: **27 166 bytes de flash (88 %)** y **1 283 bytes de RAM global (62 %)**, quedando 765 bytes para variables locales/pila.
+Última compilación verificada: **27 014 bytes de flash (87 %)** y **1 331 bytes de RAM global (64 %)**, quedando 717 bytes para variables locales/pila.
 
 ## Limitaciones y pendientes conocidos
 
@@ -321,4 +340,5 @@ Librerías necesarias:
 - Las pulsaciones largas individuales y el cuarto par muestran códigos `12…17` y `84` sin función asignada (modo pedalera).
 - El índice de pistas usa solo `ntrackuni` (`0…9`); las decenas mostradas en pantalla no seleccionan pista de forma coherente. Hay que definir si son 10 o 100 pistas.
 - A7 se usa actualmente para SYNC; si se agregan pedales de expresión habrá que reasignar pines o separar un perfil MIDI-only.
+- La reversa por pista y el half-speed (reproducción a media velocidad) no están implementados por ahora; `halve`/`double` sí están disponibles como cambio de longitud del loop.
 - El feedback y los LEDs nuevos requieren la copia `super8_fb` y el segundo puerto loopMIDI; el Super8 original no los emite.
