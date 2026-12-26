@@ -1,0 +1,2996 @@
+desc:Super8 FB TL - Super8 con feedback, largo por pista y latch por compas (basado en Super8 de Cockos)
+
+// Copyright (C) 2015 and onward Cockos Inc
+// LICENSE: LGPL v2 or later - http://www.gnu.org/licenses/lgpl.html
+// Copia modificada para Rob382: acciones globales extra y feedback CC por canal 16.
+// El Super8 original de REAPER no se modifica.
+
+// General notes:
+// 8 channels of audio input (1 channel per channel)
+// 9 channels of audio output (1 channel per channel, 9th channel is selected-channel-only monitoring output)
+
+// 8 channels are all synchronized. You can turn each channel on and off and overdub on each channel.
+
+// MIDI assignments are mappable by right-click-dragging them in the UI.
+//   - right click to cycle note/CC/PC/off
+//   - ctrl/cmd+right click to assign to the last MIDI event received
+//
+// for each channel:
+//   - note1=if not recording, start record
+//           if already recording (and initial length-setting pass), set length and continue (overdub)
+//           if already recording (and length is set), go back to playback
+//   - note2=toggle playback (stop/rec->play, play->stop)
+//   - note3=toggle selected-for-monitoring
+//   - note4=reverse loop
+// Right click the channel's monitoring icon to go through off/auto/always-on. 
+//   - I use 'off' for things like mic'd drums
+//   - I use 'always-on' for stuff where the source should always be audible (usually looping is less important)
+
+// extra buttons:
+// - halve length
+// - double length
+// - double length (no repeat) -- if there's existing content after the current loop, it won't be overwritten
+// - x-fade shortened loop: crossfade at the loop boundary, use after shortening a loop
+//   fadesize sub-button (drag): fade this amount when halving loop or when running the 
+//     x-fade shortened loop command.
+//     If you intend to double (no repeat) back up, set to 0ms and accept the clicks.
+// - play all: play all channels that have content, or if all channels that have content are playing, stop
+// - rec/play selected: cycle the selected channel (or channels, if linked) between stop/record/play/stop
+// - rec/overdub selected: send rec/overdub (note1) to the selected channel
+// - play/stop selected: send play/stop (note2) to the selected channel
+// - add to project: add active channels as .wav files to the end of the project, on their respective tracks,
+//   setting the tempo accordingly. (!) This uses a new undocumented (except for this) JSFX API...
+// - kill (click) -- delete ALL!
+// - clear selected: borra solo la pista seleccionada (deja las demas).
+// - undo/redo por pista (nota de seleccion de pista + 8): alterna entre el
+//   estado actual y el anterior del ultimo overdub o clear de esa pista
+//   (un nivel global, con un buffer de respaldo que se intercambia).
+
+// top menu items:
+// - sync: off: classic freeform mode.
+//         project: synchronize loop length to project tempo/beat count. if project is playing back
+//           then loop is synchronized
+//         playback: full transport sync
+// - offs/length: (classic freeform only) adjust start/end points of loop
+// - click cnt: loop length in clicks. affects metronome output, visual click, and loop length
+//              in synchronized modes
+// - vclick: visual click, if click cnt is enabled, display offset (or off)
+// - start gate: when recording the initial loop, use this gate value before starting recording 
+//   (useful for hand-shortages)
+// - latch: wait to run commands until next loop iteration
+// - latch sel (nuevo): modo de latch selectivo. Solo encola hasta el siguiente
+//   ciclo las acciones de transporte (rec/play/stop por pista, play all/stop all
+//   y half/double). La seleccion (sel), reverse y kill son inmediatos.
+//   La pista destino de rec/play/stop selected se resuelve al pulsar, no al latchear.
+
+<? nch < 1 ? nch = 8 ?>
+<? maxmem < 8 ? maxmem = 256 ?>
+<?
+  loop(x=0;nch,printf("in_pin:input %d\n",x+=1));
+  loop(x=0;nch,printf("out_pin:output %d\n",x+=1));
+?>
+out_pin:monitor output
+out_pin:click output
+
+config: nch "Channels" 8 1 2 4 8="8 (namesake)" 12 16 24 32 48
+config: maxmem "Memory Size -preserve-config" 256 64="64MB - max length 0:20 for 8 channels @ 44.1kHz (incl. undo)" 128="128MB - max length 0:41 for 8 channels @ 44.1kHz (incl. undo)" 256="256MB (default) - max length 1:24 for 8 channels @ 44.1kHz (incl. undo)" 512="512MB - max length 2:49 for 8 channels @ 44.1kHz (incl. undo)" 1024="1GB - max length 5:38 for 8 channels @ 44.1kHz (incl. undo)"
+
+options: maxmem=<? printf("%d",maxmem*1024*128); ?> no_meter gfx_idle prealloc=* 
+
+slider1:g_slider_sync=0<0,2,1{off,project,playback}>-Sync
+slider4:g_slider_click_cnt=0<0,64,1>-Click count/length
+
+@init
+
+// constants
+g_nchan = <? printf("%d",nch) ?>;
+g_max_alloc = __memtop(); // JSFX memory available
+g_latchq_len = 1024; // 1024 eventos MIDI encolables para latch (4 ints: m1,m2,m3,pista)
+// Un buffer extra (del mismo tamano) se reserva para el undo/redo.
+g_swap_len = 8192; // bloque temporal para intercambiar pista y respaldo
+g_maxlen = ((g_max_alloc - 4096 - g_latchq_len*4 - g_swap_len)/(g_nchan+1))|0; // use nearly all of available memory
+g_infthreshdb = -120;
+g_infthresh = 10^(g_infthreshdb/20);
+g_latchmode=0;
+g_latchselmode=0;
+
+// per-channel state/configuration record (mem_stlist)
+st_monmode = 0; // mirrors chX.monmode
+st_note1 = 1; // mirrors chX.note/chX.note2/chX.note3/chX.note4
+st_note2 = 2;
+st_note3 = 3;
+st_note4 = 4; // reverse note
+
+st_state = 5; // 0=off, 1=play, 2=recording
+st_buf   = 6; // pointer to audio buffer
+st_dirty = 7;  // set if buffer is dirty, and also may indicate how much of it 
+               // is using max(mem_stlist[st_dirty],chX.dirty_top+1)
+st_lastd = 8; // UI flags for mode + monitor + dirty
+st_lastpkupd = 9; // time of last peak drawin
+st_peak_in = 10;
+st_rdc = 11; // msec, chX.rdc is samples
+st_div = 12; // legado de Super8; con largo por pista ya no divide (se conserva por config)
+st_fade_size = 13; // fadeout size
+st_len = 14; // largo propio del loop de esta pista en muestras (0 = sin loop)
+st_org = 15; // fase global (muestras) que corresponde a la posicion 0 de la pista
+st_offs = 16; // desplazamiento dentro del buffer de la pista (recorte freeform)
+st_first = 17; // 1 durante la grabacion inicial que define el largo de la pista
+st_soff = 18; // indice del buffer donde arranco la grabacion inicial
+st_lpos = 19; // latch por vuelta: ultimo contador de vueltas visto (-1 = sin iniciar)
+st_num = 20;
+
+function recalc_fades() (
+  g_fadespeed = exp(-1/(srate * 0.002));  // fade speed for monitoring
+  g_slope_recin = 1/(srate * 0.001); // fade length for starting rec
+  g_slope_recout = -1/(srate * 0.030); // fade length for ending rec
+  g_slope_playin = 1/(srate * 0.050); // fade length for starting playback
+  g_slope_playout = -1/(srate * 0.050); // fade length for ending playback
+);
+
+recalc_fades();
+
+function get_section(s) local(r) ( s?(r=s):r; );
+
+// Helpers de largo por pista (fase maestra global + longitud/origen por pista).
+// Devuelve el indice de la primera pista con loop definido, o -1.
+function ref_track_idx() local(i,p,r)
+(
+  r = -1;
+  p = mem_stlist;
+  i = 0;
+  loop(g_nchan,
+    r < 0 && p[st_len] > 0 && !p[st_first] ? (r = i);
+    p += st_num;
+    i += 1;
+  );
+  r;
+);
+
+function hay_loops() local(p,r,i)
+(
+  r = 0;
+  p = mem_stlist;
+  i = 0;
+  loop(g_nchan,
+    p[st_len] > 0 ? (r = 1);
+    p += st_num;
+    i += 1;
+  );
+  r;
+);
+
+// Hay al menos una pista con largo definido (no en grabacion inicial).
+function hay_loops_curso() local(p,r,i)
+(
+  r = 0;
+  p = mem_stlist;
+  i = 0;
+  loop(g_nchan,
+    p[st_len] > 0 && !p[st_first] ? (r = 1);
+    p += st_num;
+    i += 1;
+  );
+  r;
+);
+
+// Pista de referencia para la UI/click: la seleccionada si tiene loop,
+// si no la primera pista con loop. Devuelve -1 si no hay loops.
+function ref_idx_ui() local(i)
+(
+  i = g_chan_selected;
+  (i < 0 || i >= g_nchan || mem_stlist[i*st_num + st_len] <= 0) ? i = ref_track_idx();
+  i;
+);
+
+// Puntero al registro de la pista de referencia UI, o -1.
+function rec_ref_ui() local(i)
+(
+  i = ref_idx_ui();
+  i >= 0 ? mem_stlist + i*st_num : -1;
+);
+
+// Posicion actual (0..len-1) de una pista dada su rec.
+function pos_pista(rec) local(r,l)
+(
+  l = rec[st_len];
+  l > 0 ? (
+    r = (g_phase - rec[st_org]) % l;
+    r < 0 ? r += l;
+  ) : (
+    r = 0;
+  );
+  r;
+);
+
+// Actualiza las variables globales de referencia que usa la UI/click.
+function actualizar_ref_ui() local(p)
+(
+  p = rec_ref_ui();
+  p >= 0 ? (
+    g_offs = p[st_offs];
+    // Durante la grabacion inicial el largo aun crece de forma secuencial:
+    // la barra de progreso no debe usar modulo (evita saltos hacia atras).
+    p[st_first] ? (
+      cfgp_sync[] != 0 ? (
+        g_length = max(g_grid_u, 1);
+        g_pos = p[st_len] % g_length;
+      ) : (
+        g_length = max(p[st_len], 1);
+        g_pos = p[st_len];
+      );
+    ) : (
+      g_length = p[st_len];
+      g_pos = pos_pista(p);
+    );
+  ) : (
+    g_length = 0;
+    g_offs = 0;
+    g_pos = 0;
+  );
+);
+
+// La pista idx tiene un loop terminado (no en grabacion inicial)?
+function pista_loop_ok(idx) local(r)
+(
+  r = 0;
+  idx >= 0 && idx < g_nchan ? (
+    r = mem_stlist[idx*st_num + st_len] > 0 && !mem_stlist[idx*st_num + st_first];
+  );
+  r;
+);
+
+// Indice unico sobre el que operar half/double/x-fade (-1 = todas).
+function hd_only_idx() (
+  (cfgp_hdscope[] && g_chan_selected >= 0 && g_chan_selected < g_nchan) ? g_chan_selected : -1;
+);
+
+// half/double/x-fade: alcance valido? (todo, o pista seleccionada con loop).
+function hd_algo_valido() (
+  cfgp_hdscope[] ? pista_loop_ok(g_chan_selected) : hay_loops_curso();
+);
+
+// Unidad de cuantizacion (muestras) en modo sync: un compas del proyecto
+// (ts_num tiempos). Se usa para fijar el largo de cada pista en su primera
+// grabacion y al cargar archivos; el ajuste "length" (click cnt) solo define
+// el ciclo del click/vclick y no limita el largo minimo de los loops.
+// Se calcula en @block (g_grid_u) para que tambien este disponible desde @gfx
+// (tempo/ts_* solo son fiables en audio).
+function grid_sync_len() (
+  max(g_grid_u, 1);
+);
+
+// Un salto hacia atras del transporte (repeticion de una seleccion de tiempo
+// en REAPER) es de un numero entero de compases? Si lo es, la fase maestra
+// sigue contando en vez de saltar hacia atras, para que los loops de largos
+// distintos sigan girando sin cortes al repetirse la region.
+function jump_es_compas(jump) local(k,u,tol)
+(
+  u = max(g_grid_u, 1);
+  tol = min(u*0.05, srate*0.02);
+  k = floor(jump / u + 0.5);
+  k >= 1 && abs(jump - k*u) <= tol;
+);
+
+function alloc(sz) ( (this.top+=sz)-sz; );
+
+function updatefromrec() instance(rec)
+(
+  this.note  = rec[st_note1];
+  this.note2 = rec[st_note2];
+  this.note3 = rec[st_note3];
+  this.note4 = rec[st_note4];
+  this.monmode = rec[st_monmode];
+  this.rdc =(rec[st_rdc]*.001*srate+.5)|0;
+  this.div = 1 / rec[st_div];
+);
+
+function init(x, n1,n2,n3) 
+  instance(idx rec buf monvol fpos fpos2 fpos_slope fpos2_slope dirty_top) 
+(
+  idx = x;
+  fpos_slope = monvol = fpos = fpos2 = fpos2_slope = 0;
+  dirty_top = -1;
+  buf = alloc(g_maxlen);
+  
+  rec = mem_stlist + x*st_num;
+  rec[st_note1] = n1;
+  rec[st_note2] = n2;
+  rec[st_note3] = n3;
+  rec[st_note4] = 128;
+  rec[st_state]=0;
+  rec[st_lastd]=-1;
+  rec[st_dirty]=0;
+  rec[st_monmode] = 1;
+  rec[st_buf] = buf;
+  rec[st_peak_in] = 0;
+  rec[st_rdc] = 0;
+  rec[st_div] = 1;
+  rec[st_fade_size] = 0;
+  rec[st_len] = 0;
+  rec[st_org] = 0;
+  rec[st_offs] = 0;
+  rec[st_first] = 0;
+  rec[st_soff] = 0;
+  rec[st_lpos] = -1;
+
+  this.updatefromrec();
+);
+
+// clearing the buffer when starting recording on a particular channel
+function set_need_zero(dt) global(g_maxlen) instance(need_zero nz_0) (
+  need_zero = max(need_zero, min(g_maxlen,dt+1));
+  nz_0 = -1;
+);
+function process_need_zero(p1, p2) global()
+  instance(need_zero nz_0 nz_0e nz_1 nz_1e nz_2 buf) 
+  local(sz)
+(
+  nz_0 === -1 ? (
+    // three write pointers:  0..p1 p1..p2 p2..need_zero
+    nz_0 = 0;
+    nz_0e = nz_1 = min(p1,p2);
+    nz_1e = nz_2 = max(p1,p2);
+  );
+  
+  (sz = min(8, nz_0e-nz_0)) > 0 ? ( memset(buf + nz_0, 0, sz); nz_0 += sz; );
+  (sz = min(8, nz_1e-nz_1)) > 0 ? ( memset(buf + nz_1, 0, sz); nz_1 += sz; );
+  (sz = min(8, need_zero-nz_2)) > 0 ? ( memset(buf + nz_2, 0, sz); nz_2 += sz; );
+  nz_2 >= need_zero && nz_1 >= nz_1e && nz_0>=nz_0e ? need_zero=0;
+);
+
+// Guarda una copia del buffer de una pista (y su estado) en el buffer de undo.
+// Un solo nivel global: el siguiente overdub o clear reemplaza la copia.
+// Con largo por pista se guarda tambien el largo/origen/offs de esa pista.
+function guardar_undo(rec, buf, idx, dirtylen, prevst) local(dlen)
+(
+  rec[st_len] > 0 && !rec[st_first] ? (
+    dlen = min(g_maxlen, max(dirtylen, rec[st_offs] + rec[st_len]));
+    dlen > 0 ? (
+      memcpy(g_undo_buf, buf, dlen);
+      g_undo_chan = idx;
+      g_undo_dirty = dlen;
+      g_undo_len = rec[st_len];
+      g_undo_org = rec[st_org];
+      g_undo_offs = rec[st_offs];
+      g_undo_state = prevst;
+      g_undo_valid = 1;
+    );
+  );
+  0;
+);
+
+// Fija el largo definitivo de una pista al terminar su grabacion inicial.
+// En sync el largo es la duracion grabada (desde que se pulso rec) cuantizada
+// al compas mas cercano del proyecto; el origen de fase es el inicio de ese
+// compas, asi que el contenido queda alineado a la rejilla del proyecto y la
+// cola que sobrepasa el largo se envuelve al principio. En free conserva lo
+// grabado.
+function finalizar_grabacion_inicial(idx) local(rec,buf,rec_end,soff,e,len,k,u,maxbuf,w,src,n,ov)
+(
+  rec = mem_stlist + idx*st_num;
+  rec[st_first] ? (
+    soff = rec[st_soff];
+    buf = rec[st_buf] + rec[st_offs];
+    maxbuf = max(g_maxlen - rec[st_offs], 1);
+    rec_end = min(floor(rec[st_len]), maxbuf);
+    soff = floor(soff);
+    soff < 0 ? soff = 0;
+    soff > rec_end ? soff = rec_end;
+    e = rec_end - soff;
+    cfgp_sync[] != 0 ? (
+      u = max(grid_sync_len(), 1);
+      k = floor((e + u*0.5) / u)|0;
+      k < 1 ? k = 1;
+      len = k * u;
+      len > maxbuf ? len = maxbuf;
+    ) : (
+      len = max(e, 1);
+      len > maxbuf ? len = maxbuf;
+    );
+    // Ajustar el contenido al largo final: indices = fase - origen (mod len).
+    rec_end <= len ? (
+      soff > 0 ? (memset(buf, 0, soff));
+      rec_end < len ? (memset(buf + rec_end, 0, len - rec_end));
+    ) : (
+      // Cada vuelta grabada de mas se envuelve al principio (la ultima manda).
+      w = 1;
+      while (w*len < rec_end) (
+        src = w*len;
+        n = min(len, rec_end - src);
+        memcpy(buf, buf + src, n);
+        w += 1;
+      );
+      ov = rec_end - (w-1)*len;
+      ov < soff ? (memset(buf + ov, 0, soff - ov));
+    );
+    rec[st_len] = len;
+    rec[st_dirty] = rec[st_offs] + len;
+    rec[st_first] = 0;
+    rec[st_soff] = 0;
+    rec[st_lpos] = -1;
+    g_ui_ver += 1;
+  );
+  0;
+);
+
+function setstate(st) instance(fpos_slope, fpos2_slope, rec) local(dt prev tp u)
+(
+  prev = rec[st_state];
+
+  // Termina la grabacion inicial que define el largo de esta pista.
+  // Con note1 (st==2 y prev==2) se fija el largo y se sigue en overdub,
+  // igual que Super8 original; con play/stop (st==1) se fija y se reproduce.
+  rec[st_first] && (st != 2 || prev == 2) ? (
+    st == 0 ? (
+      rec[st_first] = 0; rec[st_len] = 0; rec[st_org] = 0;
+      rec[st_offs] = 0; rec[st_soff] = 0; rec[st_dirty] = 0;
+    ) : finalizar_grabacion_inicial(this.idx);
+  );
+
+  // Undo antes de overdub o regrabacion desde parada sobre pista con contenido.
+  st == 2 && prev != 2 && rec[st_dirty] > 0 && rec[st_len] > 0 ? (
+    guardar_undo(rec, this.buf, this.idx, rec[st_dirty], prev);
+  );
+
+  // Inicio de grabacion sobre pista vacia: primera pasada que fija su largo.
+  st == 2 && prev != 2 && rec[st_len] == 0 && !rec[st_first] ? (
+    cfgp_sync[] == 0 ? (
+      hay_loops() ? (
+        rec[st_org] = g_phase;
+      ) : (
+        g_phase = 0;
+        rec[st_org] = 0;
+      );
+    ) : (
+      u = grid_sync_len();
+      rec[st_org] = floor(g_phase / u) * u;
+    );
+    rec[st_offs] = 0;
+    rec[st_dirty] = 0;
+    rec[st_soff] = floor(max(0, g_phase - rec[st_org]));
+    // st_len arranca en el offset dentro de la celda de cuantizacion y crece
+    // de forma secuencial (independiente de saltos de play_position cuando
+    // REAPER repite la seleccion de tiempo).
+    rec[st_len] = rec[st_soff];
+    rec[st_first] = 1;
+  );
+
+  // Mascara para feedback: la pista empezo a grabar estando vacia.
+  st == 2 && prev != 2 ? (
+    rec[st_len] > 0 || rec[st_dirty] > 0 ? (
+      g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<this.idx));
+    ) : (
+      g_rec_empty_mask = g_rec_empty_mask | (1<<this.idx);
+    );
+  ) : st != 2 ? (
+    g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<this.idx));
+  ) : prev == 2 && st == 2 && rec[st_len] > 0 ? (
+    g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<this.idx));
+  );
+
+  rec[st_state] ? (
+    st == 0 ? (
+      g_active_mask &= -(1<<this.idx + 1);
+      g_prevent_processing &= 0xe; // cancelar espera de gate
+      g_gate_idx = -1;
+    ) : rec[st_len] > 0 ? (
+      g_prevent_processing &= 0xe;
+      g_gate_idx = -1;
+      st == 2 && (prev == 1 || prev == 2) ? (
+        tp = pos_pista(rec);
+        this.extra_recording = (tp == 0 || tp == rec[st_len]) ? (0|min(srate*.5, g_maxlen - (rec[st_offs] + rec[st_len]))) : 0;
+      );
+    );
+  ) : (
+    st > 0 ? (
+      // Regrabacion desde parada sobre pista con contenido: se limpia el
+      // contenido previo y se reescribe sobre la misma longitud.
+      st == 2 && prev == 0 && rec[st_len] > 0 && (dt = max(rec[st_dirty], this.dirty_top + 1)) > 0 ? (
+        this.set_need_zero(dt);
+        this.dirty_top = -1;
+        rec[st_dirty] = 0;
+      );
+      (g_active_mask |= (1<<this.idx)) == (1<<this.idx) ? (
+        st == 2 ? (
+          cfgp_gate[] > g_infthreshdb && cfgp_sync[] == 0 ? (
+            g_recstart_gate = 10^(cfgp_gate[]/20);
+            g_prevent_processing |= 1;
+            g_gate_idx = this.idx;
+          ) : (
+            g_prevent_processing &= 0xe;
+            g_gate_idx = -1;
+          );
+        );
+      );
+    );
+  );
+
+  rec[st_state] = st;
+  rec[st_dirty] = max(max(rec[st_dirty], this.dirty_top + 1), st == 2);
+  rec[st_len] > 0 && st != 2 ? (
+    rec[st_dirty] = max(rec[st_dirty], rec[st_offs] + rec[st_len]);
+  );
+
+  st == 2 ? (
+    fpos_slope = g_slope_recin;
+    fpos2_slope = g_slope_playin;
+    prev != 2 ? (this.extra_recording = 0);
+  ) : (
+    fpos_slope = g_slope_recout;
+    fpos2_slope = st > 0 ? g_slope_playin :
+                  (rec[st_fade_size] > 0 && rec[st_len] > 0) ? -1/(rec[st_fade_size]*rec[st_len]) :
+                  g_slope_playout;
+    this.extra_recording = 0;
+  );
+  g_ui_ver += 1;
+);
+
+function get_linked_rec(idx) ( 
+  cfgp_link[]&(1<<(idx>>1)) ? mem_stlist+st_num*(idx~1) : -1; 
+);
+
+function is_chan_selected(idx) (
+  g_chan_selected == idx ||
+    ((cfgp_link[]&(1<<(idx>>1))) && g_chan_selected == idx~1);
+);
+
+function setstate_for_rec(rec, state) (
+  rec = (rec-mem_stlist)/st_num;
+  <? loop(x=0;nch, printf("rec == %d ? ch%d.setstate(state) :\n",x,x+1); x+=1) ?> 0;
+);
+
+function play_or_stop_all() local(want_state rec)
+(
+  want_state = 0;
+  rec = mem_stlist;
+  loop(g_nchan,
+    rec[st_state] != 1 && rec[st_len] > 0 ? want_state = 1;
+    rec += st_num;
+  );
+  loop(g_nchan,
+    rec -= st_num;
+    rec[st_state] != want_state && (rec[st_len] > 0 || rec[st_state]) ? setstate_for_rec(rec,want_state);
+  );
+);
+
+function rev_stop() instance (rec)
+(
+  atomic_set(this.rev_requested,0);
+  this.rev_state=0;
+);
+
+function reverse() instance(rec) local(l)
+(
+  atomic_add(this.rev_requested,1);
+  l = (g_length * this.div)|0;
+  rec[st_dirty] = this.dirty_top = max(rec[st_dirty],max(this.dirty_top,l));
+  rec[st_lastd] = -1;
+);
+
+function onmsg(m1,m2,m3) instance(rec,note,note2,note3,note4)
+  local(newstate)
+(
+   newstate = -1;
+   (m2 == note && (m2 != note2 || rec[st_state]==0)) || m2 == 1024+rec+st_note1 ? (
+     newstate = (rec[st_state] == 2 && !rec[st_first]) ? 1 : 2;
+   ) : m2 == note2  || m2 == 1024+rec+st_note2 ? (
+     newstate = rec[st_state] == 2 || (rec[st_state]==0 && rec[st_len] > 0) ? 1 : 0
+   ) : m2 == note3 ? (
+     g_chan_selected = (g_chan_selected == this.idx) ? -1 : this.idx;
+   ) : m2 == note4 || m2 == 1024+rec+st_note4 ? (
+     this.reverse();
+   );
+   newstate >= 0 ? (
+     this.setstate(newstate);
+     setstate_for_rec(get_linked_rec(this.idx), newstate);
+     g_chan_selected = this.idx;
+   );
+);
+
+// Feedback hacia la pedalera (Arduino Nano) para display y LEDs.
+// CC en canal MIDI 16 (status 0xBF), solo se envia cuando cambia el estado:
+//   CC 100: 0 = ninguna pista seleccionada, 1..8 = pista seleccionada
+//   CC 101: 0 = parada vacia, 1 = parada con contenido, 2 = reproduciendo,
+//           3 = grabacion inicial en pista vacia (primera pasada),
+//           4 = overdub (pista con contenido)
+function chan_onmsg(m1,m2,m3)
+(
+  (m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel) && g_chan_selected>=0 ? (
+    m2 = 1024 + mem_stlist + g_chan_selected*st_num + st_note1 +
+      (mem_stlist[g_chan_selected*st_num + st_state]?1:0);
+  );
+  (m2 == cfgp_recsel[] || m2 == 1024+cfgp_recsel) && g_chan_selected>=0 ? (
+    m2 = 1024 + mem_stlist + g_chan_selected*st_num + st_note1;
+  );
+  (m2 == cfgp_playstopsel[] || m2 == 1024+cfgp_playstopsel) && g_chan_selected>=0 ? (
+    m2 = 1024 + mem_stlist + g_chan_selected*st_num + st_note2;
+  );
+
+  m2 == cfgp_playall[] || m2 == 1024+cfgp_playall ? play_or_stop_all();
+  <? loop(x=0;nch, printf("ch%d.onmsg(m1,m2,m3);\n",x+=1)) ?>
+);
+
+// Pista destino de un mensaje MIDI para el latch por vuelta de pista:
+// 0..7 pista concreta, -1 accion global (se ejecuta cuando todas las pistas
+// con loop dieron su vuelta). Los mensajes internos >=1024 codifican el
+// puntero al campo de la pista; los botones globales de la UI inyectan
+// 1024 + puntero de cfgp_* y se resuelven por su nota/valor.
+function track_for_m2(m2) local(p,i,r)
+(
+  r = -1;
+  m2 >= 1024 ? (
+    p = m2 - 1024;
+    p >= mem_stlist && p < mem_stlist + g_nchan*st_num ? (
+      r = ((p - mem_stlist)/st_num)|0;
+    );
+  );
+  r < 0 && m2 < 1024 ? (
+    p = mem_stlist;
+    i = 0;
+    loop(g_nchan,
+      r < 0 && (m2 == p[st_note1] || m2 == p[st_note2] || m2 == p[st_note3] || m2 == p[st_note4]) ? (r = i);
+      p += st_num;
+      i += 1;
+    );
+  );
+  r < 0 ? (
+    (m2 == cfgp_recsel[] || m2 == 1024+cfgp_recsel ||
+     m2 == cfgp_playstopsel[] || m2 == 1024+cfgp_playstopsel ||
+     m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel) &&
+      g_chan_selected >= 0 && g_chan_selected < g_nchan ? (r = g_chan_selected);
+  );
+  r;
+);
+
+// Latch clasico: resuelve al momento de pulsar la pista destino de las
+// acciones "rec/ovd sel" y "play/stop sel" (igual que el latch selectivo) y
+// devuelve el mensaje a encolar; -1 si la accion no aplica. Asi la accion
+// espera a la vuelta de la pista que estaba seleccionada al pulsar, aunque
+// despues cambie la seleccion o venga de un boton de la UI.
+function resolver_latch(m2) local(p,r)
+(
+  r = m2;
+  g_resolver_idx = track_for_m2(m2);
+  (m2 == cfgp_recsel[] || m2 == 1024+cfgp_recsel) ? (
+    g_chan_selected >= 0 ? (
+      p = mem_stlist + g_chan_selected*st_num;
+      r = 1024 + p + st_note1;
+      g_resolver_idx = g_chan_selected;
+    ) : r = -1;
+  ) : (m2 == cfgp_playstopsel[] || m2 == 1024+cfgp_playstopsel) ? (
+    g_chan_selected >= 0 ? (
+      p = mem_stlist + g_chan_selected*st_num;
+      r = 1024 + p + st_note2;
+      g_resolver_idx = g_chan_selected;
+    ) : r = -1;
+  ) : (m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel) ? (
+    g_chan_selected >= 0 ? (
+      p = mem_stlist + g_chan_selected*st_num;
+      r = 1024 + p + st_note1 + (p[st_state] ? 1 : 0);
+      g_resolver_idx = g_chan_selected;
+    ) : r = -1;
+  );
+  r;
+);
+
+function latchq_add(m1,m2,m3,trk) local(v)
+(
+  g_latchq_used < g_latchq_len ? (
+    // Nuevo ciclo de latch: reiniciar el seguimiento de vueltas.
+    g_latchq_used == 0 ? g_lpos_dirty = 1;
+    // Las acciones globales o de pistas sin loop esperan a que TODAS las
+    // pistas con loop den una vuelta completa desde este momento.
+    (trk < 0 || trk >= g_nchan) ? (
+      g_latch_seen = 0;
+    ) : (
+      (mem_stlist[trk*st_num + st_len] <= 0 ||
+       mem_stlist[trk*st_num + st_first]) ? (g_latch_seen = 0);
+    );
+    v = g_latchq_used*4;
+    g_latchq[v]=m1;
+    g_latchq[v+1]=m2;
+    g_latchq[v+2]=m3;
+    g_latchq[v+3]=trk;
+    g_latchq_used+=1;
+  );
+);
+
+// Recalcula la mascara de pistas con acciones pendientes (aviso amarillo).
+function recalcular_pendientes() local(i,r,trk,mask,j,p)
+(
+  mask = 0;
+  i = 0;
+  loop(g_latchq_used,
+    r = g_latchq + i*4;
+    trk = r[3];
+    trk >= 0 && trk < g_nchan ? (
+      mask |= (1 << trk);
+    ) : (
+      p = mem_stlist; j = 0;
+      loop(g_nchan,
+        p[st_len] > 0 || p[st_state] != 0 ? (mask |= (1 << j));
+        p += st_num; j += 1;
+      );
+    );
+    i += 1;
+  );
+  strlen(#latch_todo) > 0 ? (
+    cfgp_hdscope[] ? (
+      pista_loop_ok(g_chan_selected) ? (
+        mask |= (1 << g_chan_selected);
+      ) : (
+        j = ref_track_idx();
+        j >= 0 ? (mask |= (1 << j));
+      );
+    ) : (
+      p = mem_stlist; j = 0;
+      loop(g_nchan,
+        p[st_len] > 0 && !p[st_first] ? (mask |= (1 << j));
+        p += st_num; j += 1;
+      );
+    );
+  );
+  g_latch_pending_mask = mask;
+);
+
+// Ejecuta y quita de la cola las acciones de una pista cuando da su vuelta.
+function latchq_process_track(idx) local(i,n,w,trk,r,r2)
+(
+  n = g_latchq_used;
+  w = 0;
+  i = 0;
+  loop(n,
+    r = g_latchq + i*4;
+    trk = r[3];
+    trk == idx ? (
+      chan_onmsg(r[0], r[1], r[2]);
+    ) : (
+      w < i ? (
+        r2 = g_latchq + w*4;
+        r2[0] = r[0]; r2[1] = r[1]; r2[2] = r[2]; r2[3] = trk;
+      );
+      w += 1;
+    );
+    i += 1;
+  );
+  g_latchq_used = w;
+);
+
+// Ejecuta y quita de la cola las acciones globales (trk < 0) y las dirigidas
+// a pistas que aun no tienen loop completo (p. ej. rec en pista vacia o en
+// primera grabacion). Se llama cuando todas las pistas con loop dieron al
+// menos una vuelta completa desde que se encolaron.
+function latchq_process_global() local(i,n,w,trk,r,r2)
+(
+  n = g_latchq_used;
+  w = 0;
+  i = 0;
+  loop(n,
+    r = g_latchq + i*4;
+    trk = r[3];
+    (trk < 0 || trk >= g_nchan || !pista_loop_ok(trk)) ? (
+      chan_onmsg(r[0], r[1], r[2]);
+    ) : (
+      w < i ? (
+        r2 = g_latchq + w*4;
+        r2[0] = r[0]; r2[1] = r[1]; r2[2] = r[2]; r2[3] = trk;
+      );
+      w += 1;
+    );
+    i += 1;
+  );
+  g_latchq_used = w;
+  n - w;
+);
+
+function latchq_process() local(r)
+(
+  r=g_latchq;
+  loop(g_latchq_used,
+    chan_onmsg(r[0],r[1],r[2]);
+    r+=4;
+  );
+  g_latchq_used=0;
+);
+
+// Quita de la cola pendiente las acciones de una pista (clear/undo).
+function latchq_quitar_track(idx) local(i,n,w,trk,r,r2)
+(
+  n = g_latchq_used;
+  w = 0;
+  i = 0;
+  loop(n,
+    r = g_latchq + i*4;
+    trk = r[3];
+    trk != idx ? (
+      w < i ? (
+        r2 = g_latchq + w*4;
+        r2[0] = r[0]; r2[1] = r[1]; r2[2] = r[2]; r2[3] = trk;
+      );
+      w += 1;
+    );
+    i += 1;
+  );
+  g_latchq_used = w;
+  recalcular_pendientes();
+);
+
+// Pasa al hilo de UI las acciones globales encoladas (half/double).
+function volcar_todo_ahora() local(l)
+(
+  l = strlen(#latch_todo);
+  l > 0 && strlen(#mainthread_todo) + l <= 100 ? (
+    strcat(#mainthread_todo, #latch_todo);
+    #latch_todo = "";
+  );
+);
+
+// Ejecuta ya todo lo que este pendiente en latch (al desactivar latch).
+function ejecutar_latch_ahora() (
+  g_latchq_used > 0 ? latchq_process();
+  volcar_todo_ahora();
+  recalcular_pendientes();
+  g_bar_pend = 0;
+);
+
+function toggle_latch_all() (
+  g_latchmode ? (
+    g_latchmode = 0;
+    cfgp_latch[] = 0;
+    ejecutar_latch_ahora();
+  ) : (
+    // Si venia de latch selectivo, ejecutar lo pendiente antes de cambiar.
+    g_latchselmode ? (
+      g_latchselmode = 0;
+      cfgp_latchsel[] = 0;
+      ejecutar_latch_ahora();
+    );
+    g_latchmode = 1;
+    cfgp_latch[] = 1;
+  );
+  recalcular_pendientes();
+  g_ui_ver += 1;
+);
+
+function toggle_latchsel() (
+  g_latchselmode ? (
+    g_latchselmode = 0;
+    cfgp_latchsel[] = 0;
+    ejecutar_latch_ahora();
+  ) : (
+    g_latchmode ? (
+      g_latchmode = 0;
+      cfgp_latch[] = 0;
+      ejecutar_latch_ahora();
+    );
+    g_latchselmode = 1;
+    cfgp_latchsel[] = 1;
+  );
+  recalcular_pendientes();
+  g_ui_ver += 1;
+);
+
+function toggle_hdscope() (
+  g_hdscope = !g_hdscope;
+  cfgp_hdscope[] = g_hdscope;
+  recalcular_pendientes();
+  g_ui_ver += 1;
+);
+
+function toggle_latchbar() (
+  g_latchbar = !g_latchbar;
+  cfgp_latchbar[] = g_latchbar;
+  g_lpos_dirty = 1;
+  g_latch_seen = 0;
+  g_ui_ver += 1;
+);
+
+// Al cambiar el modo de sync se realinean los loops existentes al origen de
+// fase global (0): en sync quedan alineados al proyecto; en free siguen desde
+// la fase actual.
+function sync_modo_cambiado() local(p,i)
+(
+  p = mem_stlist;
+  i = 0;
+  loop(g_nchan,
+    p[st_len] > 0 && !p[st_first] ? (
+      p[st_org] = 0;
+      p[st_lpos] = -1;
+    );
+    p += st_num;
+    i += 1;
+  );
+  g_offs = 0;
+  g_bar_last = -9999;
+  g_bar_pend = 0;
+  g_phase_off = 0;
+  g_prev_playing = 0;
+  g_prev_samplesblock = 0;
+  g_lpos_dirty = 1;
+  g_latch_seen = 0;
+  g_ui_ver += 1;
+);
+
+function send_feedback() local(sel st idx rec)
+(
+  sel = 0;
+  st = 0;
+  g_chan_selected >= 0 ? (
+    idx = g_chan_selected;
+    sel = idx + 1;
+    rec = mem_stlist + idx*st_num;
+    rec[st_state] == 1 ? (
+      st = 2;
+    ) : rec[st_state] == 2 ? (
+      st = (rec[st_first] || (g_rec_empty_mask & (1<<idx))) ? 3 : 4;
+    ) : (
+      st = rec[st_len] > 0 ? 1 : 0;
+    );
+  );
+  (g_fb_sel != sel || g_fb_state != st) ? (
+    g_fb_sel = sel;
+    g_fb_state = st;
+    midisend(0, 0xBF, 100, sel);
+    midisend(0, 0xBF, 101, st);
+  );
+);
+
+function process_rev(buf)
+  instance(rev_state, rev_pos, rev_p0, rev_p1, rev_p2,
+           rev_fade_pos, rev_fade_slope, l_length, l_pos, l_offs)
+  local(tmpo old)
+  global(srate)
+(
+  // if the user reverses right after starting recording, shrug
+  this.need_zero > 0 ? this.process_need_zero(l_offs+l_length,l_offs+l_length);
+
+  // process reverse ahead of the read pointer
+  // if l_pos is more than halfway, then we go until the end, then the mirror of the original l_pos+1
+  // if l_pos is less than halfway, we go until the halfway point, then to the mirror of the original l_pos+1
+  rev_pos === -1 ? (
+    rev_pos = (l_length/2)|0; // number of samples we need to reverse, also the halfway point
+    rev_fade_slope = 1.0/(srate * 0.030);
+    rev_fade_pos = 0;
+    rev_p0 = l_pos;
+    rev_p1 = l_pos < rev_pos ? rev_pos+1 : l_length;
+    rev_p2 = l_length - 1 + 1 - l_pos;
+  );
+  loop(min(20, rev_pos), // a 10s loop will take 500ms to reverse
+    tmpo = buf + l_length - 1 - rev_p0;
+    old=buf[rev_p0];
+    buf[rev_p0] = tmpo[];
+    tmpo[] = old;
+    (rev_p0 += 1) == rev_p1 ? rev_p0 = rev_p2;
+    rev_pos -= 1;
+  );
+  rev_fade_pos = min(rev_fade_pos + rev_fade_slope, 1);
+  rev_pos == 0 && rev_fade_pos == 1 ? rev_state=0;
+  buf[l_pos] * rev_fade_pos + buf[l_length - 1 - l_pos] * (1-rev_fade_pos);
+);
+
+function process(s)
+  instance(fpos, fpos2, monvol, monmode, rec, peak_in, div, l_length, l_pos, l_offs)
+  local(r,wrpos,buf,sc,first,ok)
+(
+  g_prevent_processing===0 ? (
+    fpos = min(max(0,fpos+this.fpos_slope),1);
+    sc = sqr(fpos2 = min(max(0,fpos2+this.fpos2_slope),1));
+  ) : (
+    fpos = fpos2 = sc = 0;
+  );
+  peak_in = max(abs(s),peak_in);
+
+  l_offs = rec[st_offs];
+  l_length = rec[st_len];
+  first = rec[st_first];
+  buf = this.buf + l_offs;
+  ok = 0;
+  r = 0;
+  wrpos = 0;
+  l_pos = 0;
+
+  first ? (
+    // Grabacion inicial: contador secuencial de muestras. No depende de
+    // g_phase/play_position, asi que sigue grabando de corrido aunque REAPER
+    // repita la seleccion de tiempo (el loop del proyecto) a mitad de la toma.
+    l_pos = l_length;
+    ok = g_prevent_processing === 0 && l_pos < g_maxlen - l_offs;
+    ok ? (
+      wrpos = l_pos;
+      l_length = l_pos + 1;
+      rec[st_len] = l_length;
+    );
+    this.extra_recording = 0;
+  ) : l_length > 0 ? (
+    // Reproduccion / overdub normal: cada pista usa su propio largo y posicion.
+    l_pos = pos_pista(rec);
+    wrpos = l_pos;
+    ok = 1;
+    this.extra_recording > 0 && (l_offs + l_length + l_pos) < g_maxlen ? (
+      buf[l_length + l_pos] = s; // write past the end of the loop (in case we want to trim later)
+      this.dirty_top = max(this.dirty_top, l_length + l_pos + l_offs);
+      this.extra_recording -= 1;
+    ) : this.extra_recording = 0;
+    this.rdc < l_length ? (
+      wrpos = l_pos - this.rdc;
+      wrpos < 0 ? wrpos += l_length;
+    );
+    this.need_zero > 0 ? this.process_need_zero(l_offs + wrpos, l_offs + l_pos);
+    r = this.rev_state !== 0 ? this.process_rev(buf)*sc : (sc > 0.0001 ? buf[l_pos]*sc : 0);
+  ) : (
+    this.extra_recording = 0;
+  );
+  monmode === 0 ? (
+    // no monitoring
+    fpos > 0.0001 && ok ? (
+      this.dirty_top = max(this.dirty_top, wrpos + l_offs);
+      buf[wrpos] += s*fpos;
+    );
+    r;
+  ) : (
+    this.monmode_sel ? (
+      monvol = 1 + (monvol-1)*g_fadespeed;
+    ) : (
+      monvol *= g_fadespeed;
+    );
+    fpos > 0.0001 && ok ? (
+      this.dirty_top = max(this.dirty_top, wrpos + l_offs);
+      buf[wrpos] += s*fpos;
+    );
+    ok && fpos > 0.0001 && wrpos == l_pos ? (
+      r + s*max(fpos*sc, monvol);
+    ) : (
+      r + s*monvol;
+    );
+  );
+);
+
+function redraw_channels() local(p)
+(
+  p=mem_stlist+st_lastd;
+  loop(g_nchan,
+    p[0] = -1;
+    p+=st_num;
+  );
+);
+
+function repeatbuf(buf,osz, nsz) local(p,s)
+(
+  p=buf+osz;
+  while (p < buf+nsz) 
+  (
+    s = min(buf+nsz-p,osz);
+    memcpy(p,buf,s);
+    p+=s;
+  ); 
+);
+
+// Intercambia n muestras entre dos buffers usando el bloque temporal.
+function intercambiar_bufs(pa, pb, n) local(i, s)
+(
+  i = 0;
+  while (i < n) (
+    s = min(g_swap_len, n - i);
+    memcpy(g_swap_buf, pa + i, s);
+    memcpy(pa + i, pb + i, s);
+    memcpy(pb + i, g_swap_buf, s);
+    i += s;
+  );
+);
+
+function xfadebuf(buf, osz, nsz) local(fsz,s,ds)
+(
+  fsz = (0.001*cfgp_fade[]*srate)|0;
+  s=0;
+  osz>0 && osz == nsz ? osz += fsz;
+  fsz = min(fsz,osz-nsz)|0;
+  ds=1/fsz;
+  // fade buf[0..fsz] with buf[nsz..nsz+fsz] 
+  loop(fsz,
+    buf[0] = buf[0] * s + buf[nsz]*(1-s);
+    s+=ds;
+    buf+=1;
+  );
+ 
+);
+
+// Halve/double/x-fade sobre una pista (escala su propio largo).
+function redimensionar_pista(lp, scale, repup) local(olen,nlen,l,offs)
+(
+  olen = lp[st_len];
+  olen > 0 ? (
+    nlen = (olen*scale)|0;
+    nlen >= 1 && lp[st_offs] + nlen <= g_maxlen ? (
+      l = olen;
+      offs = lp[st_offs];
+      nlen > l ? (
+        repup ? repeatbuf(lp[st_buf] + offs, l, nlen);
+        nlen + offs > lp[st_dirty] ? lp[st_dirty] = nlen + offs;
+      ) : (
+        xfadebuf(lp[st_buf] + offs, l, nlen);
+        nlen + offs > lp[st_dirty] ? lp[st_dirty] = nlen + offs;
+      );
+      lp[st_len] = nlen;
+      lp[st_lpos] = -1;
+    );
+  );
+);
+
+// only_idx < 0 = todas las pistas; >=0 = solo esa pista.
+function adjustsizes(scale, repup, only_idx) local(lp,i)
+(
+  lp = mem_stlist;
+  i = 0;
+  loop(g_nchan,
+    (only_idx < 0 || only_idx == i) && lp[st_len] > 0 && !lp[st_first] ? redimensionar_pista(lp, scale, repup);
+    lp += st_num;
+    i += 1;
+  );
+  g_ui_ver += 1;
+  redraw_channels();
+);
+
+function updatechfromrec()
+(
+  <? loop(x=0;nch,printf("ch%d.updatefromrec();\n",x+=1)) ?>
+);
+
+function reset() local(lp)
+( 
+  g_chan_selected=-1;
+  // setstate() will latch dirty_top to st_dirty
+  <? loop(x=0;nch, x+=1; printf("ch%d.setstate(0); ch%d.rev_stop(); ch%d.dirty_top=-1;\n",x,x,x)) ?>
+  lp = mem_stlist;
+  loop(g_nchan,
+    lp[st_dirty] > 0 ? (
+      memset(lp[st_buf], 0, lp[st_dirty]);
+      lp[st_dirty] = 0;
+    );
+    lp[st_len] = 0;
+    lp[st_org] = 0;
+    lp[st_offs] = 0;
+    lp[st_first] = 0;
+    lp[st_soff] = 0;
+    lp[st_lpos] = -1;
+    lp += st_num;
+  );
+  g_phase = 0;
+  g_rec_empty_mask = 0;
+  g_latchq_used = 0;
+  g_latch_pending_mask = 0;
+  g_lpos_dirty = 1;
+  g_latch_seen = 0;
+  g_latch_todo_track = -1;
+  g_undo_valid = 0;
+  g_prevent_processing &= 0xe; // cancelar espera de gate
+  g_gate_idx = -1;
+  #latch_todo = "";
+  g_ui_ver += 1;
+);
+
+// Tras editar/restaurar una pista: limpia dirty_top, rev y fuerza redibujado.
+function refrescar_track(idx) local(p)
+(
+  <? loop(x=0;nch, printf("idx == %d ? (ch%d.dirty_top=-1; ch%d.rev_stop();) :\n",x,x+1,x+1); x+=1) ?> 0;
+  p = mem_stlist + idx*st_num;
+  p[st_lastd] = -1;
+  0;
+);
+
+// Busca la pista cuyo boton sel (note3) tiene como nota larga note3+8.
+// Devuelve el indice 0..7 o -1 si no coincide.
+function undo_idx_for_note(m2) local(i p r)
+(
+  r = -1;
+  m2 >= 0 && m2 < 128 ? (
+    p = mem_stlist;
+    i = 0;
+    loop(g_nchan,
+      r < 0 && p[st_note3] < 120 && m2 == p[st_note3] + 8 ? (r = i);
+      p += st_num;
+      i += 1;
+    );
+  );
+  r;
+);
+
+// Borra solo la pista seleccionada (deja las demas). Guarda copia para undo.
+function clear_selected() local(idx rec p i)
+(
+  idx = g_chan_selected;
+  idx >= 0 ? (
+    rec = mem_stlist + idx*st_num;
+    (rec[st_len] > 0 || rec[st_dirty] > 0 || rec[st_state] != 0 || rec[st_first]) ? (
+      rec[st_len] > 0 && rec[st_dirty] > 0 && !rec[st_first] ? (
+        guardar_undo(rec, rec[st_buf], idx, rec[st_dirty],
+          rec[st_state] == 1 ? 1 : 0);
+      );
+      rec[st_state] != 0 ? setstate_for_rec(rec, 0);
+      rec[st_first] = 0;
+      rec[st_dirty] > 0 ? memset(rec[st_buf], 0, rec[st_dirty]);
+      rec[st_dirty] = 0;
+      rec[st_len] = 0;
+      rec[st_org] = 0;
+      rec[st_offs] = 0;
+      rec[st_soff] = 0;
+      rec[st_lpos] = -1;
+      g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<idx));
+      latchq_quitar_track(idx);
+      refrescar_track(idx);
+      g_active_mask = g_active_mask & (-1 - (1<<idx));
+      hay = 0;
+      p = mem_stlist;
+      i = 0;
+      loop(g_nchan,
+        p[st_len] > 0 || p[st_state] != 0 ? (hay = 1);
+        p += st_num;
+        i += 1;
+      );
+      hay == 0 ? (
+        g_active_mask = 0;
+        cfgp_sync[] == 0 ? g_phase = 0;
+      );
+      g_ui_ver += 1;
+    );
+  );
+  0;
+);
+
+// Undo/redo de la pista idx: intercambia el estado actual con el respaldo.
+// El primer pulso deshace el ultimo overdub/clear de esa pista; el siguiente
+// rehace; y asi alterna mientras el respaldo siga siendo de esa pista.
+// Conserva el estado actual (parada/reproduciendo); si estaba grabando,
+// vuelve al estado que tenia antes de grabar.
+function undo_track(idx) local(rec lr desired cur wasrec blen bdirty bstate borg boffs alen alen_len adirty astate aorg aoffs sw hay p i)
+(
+  g_undo_valid && g_undo_chan == idx ? (
+    rec = mem_stlist + idx*st_num;
+    cur = rec[st_state];
+    wasrec = cur == 2;
+    wasrec ? setstate_for_rec(rec, 0);
+    cur = rec[st_state];
+
+    // Datos del estado actual, que pasaran a ser el respaldo (redo).
+    alen_len = rec[st_len];
+    alen = min(g_maxlen, max(rec[st_dirty], rec[st_offs] + rec[st_len]));
+    adirty = rec[st_dirty];
+    aorg = rec[st_org];
+    aoffs = rec[st_offs];
+    astate = cur;
+
+    // Datos del respaldo que se va a restaurar (undo o redo).
+    blen = g_undo_len;
+    bdirty = g_undo_dirty;
+    bstate = g_undo_state;
+    borg = g_undo_org;
+    boffs = g_undo_offs;
+
+    // Intercambiar contenido actual y respaldo.
+    sw = min(g_maxlen, max(alen, bdirty));
+    sw > 0 ? intercambiar_bufs(rec[st_buf], g_undo_buf, sw);
+
+    // El estado actual queda guardado como respaldo para el siguiente pulso.
+    g_undo_chan = idx;
+    g_undo_len = alen_len;
+    g_undo_dirty = alen;
+    g_undo_org = aorg;
+    g_undo_offs = aoffs;
+    g_undo_state = astate;
+    g_undo_valid = 1;
+
+    rec[st_first] = 0;
+    rec[st_soff] = 0;
+    rec[st_lpos] = -1;
+    bdirty > 0 && blen > 0 ? (
+      rec[st_len] = blen;
+      rec[st_org] = borg;
+      rec[st_offs] = boffs;
+      rec[st_dirty] = bdirty;
+      desired = wasrec ? (bstate ? 1 : 0) : cur;
+    ) : (
+      // Respaldo vacio (redo de un clear selected): limpiar la pista.
+      rec[st_len] = 0;
+      rec[st_org] = 0;
+      rec[st_offs] = 0;
+      rec[st_dirty] = 0;
+      desired = 0;
+    );
+    refrescar_track(idx);
+    rec[st_state] != desired ? setstate_for_rec(rec, desired);
+    lr = get_linked_rec(idx);
+    lr >= 0 && desired != cur ? setstate_for_rec(lr, desired);
+    g_chan_selected = idx;
+    latchq_quitar_track(idx);
+    g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<idx));
+    hay_loops() == 0 ? (
+      g_active_mask = 0;
+      cfgp_sync[] == 0 ? g_phase = 0;
+    );
+    g_ui_ver += 1;
+    redraw_channels();
+  );
+  0;
+);
+
+// Hay un ciclo en curso al que se pueda encolar una accion?
+// Definidas en @init para que tambien las vea @gfx.
+function latchSelActivo() local(r)
+(
+  r = 0;
+  g_latchselmode ? (
+    cfgp_sync[] == 0 ? (
+      g_active_mask != 0 && hay_loops_curso() ? (r = 1);
+    ) : (
+      (play_state & 1) && (g_latchbar || hay_loops_curso()) ? (r = 1);
+    );
+  );
+  r;
+);
+
+function latchClassicActivo() local(r)
+(
+  r = 0;
+  g_latchmode ? (
+    cfgp_sync[] == 0 ? (
+      g_active_mask != 0 && hay_loops_curso() ? (r = 1);
+    ) : (
+      (play_state & 1) && (g_latchbar || hay_loops_curso()) ? (r = 1);
+    );
+  );
+  r;
+);
+
+// Hay que latchear half/double? (latch all o latch selectivo activos).
+function hd_latch_activo() (
+  latchClassicActivo() || latchSelActivo();
+);
+
+// Pista a cuya vuelta espera half/double/x-fade encolado: la seleccionada si
+// el alcance es "sel" (y tiene loop); -1 = alcance "all" (espera a que todas
+// las pistas con loop hayan dado su vuelta).
+function encolarHalfLatch() (
+  hd_algo_valido() ? (
+    strlen(#latch_todo)<100 ? (
+      (g_latchq_used == 0 && strlen(#latch_todo) == 0) ? g_lpos_dirty = 1;
+      g_latch_seen = 0;
+      g_latch_todo_track = (cfgp_hdscope[] && pista_loop_ok(g_chan_selected)) ? g_chan_selected : -1;
+      strcat(#latch_todo, "h");
+    );
+    recalcular_pendientes();
+  );
+);
+
+function encolarDoubleLatch() (
+  hd_algo_valido() ? (
+    strlen(#latch_todo)<100 ? (
+      (g_latchq_used == 0 && strlen(#latch_todo) == 0) ? g_lpos_dirty = 1;
+      g_latch_seen = 0;
+      g_latch_todo_track = (cfgp_hdscope[] && pista_loop_ok(g_chan_selected)) ? g_chan_selected : -1;
+      strcat(#latch_todo, "d");
+    );
+    recalcular_pendientes();
+  );
+);
+
+function estbpm(len) local(bpm, tsnum) global(g_ts_num_cur, srate, cfgp_clickcnt)
+(
+  bpm = 240.0 * srate / len;
+  (tsnum = (cfgp_clickcnt[]|0)) < 2 ? tsnum = g_ts_num_cur;
+  tsnum >= 2 ? bpm *= tsnum * .25;
+
+  while (bpm < 60) ( bpm*=2; );
+  while (bpm > 240) ( bpm/=2; );
+  bpm;
+);
+
+
+// one-time initialization
+ext_noinit == 0 ? (
+  ext_noinit=1;
+  ext_nodenorm=1;
+  
+  alloc.top=32;
+  
+  g_latchq = alloc(g_latchq_len*4);
+  g_latchq_used=0;
+  #latch_todo = "";
+  
+  g_undo_buf = alloc(g_maxlen);
+  g_swap_buf = alloc(g_swap_len);
+  g_undo_valid = 0;
+  g_undo_chan = -1;
+  g_undo_len = 0;
+  g_undo_dirty = 0;
+  g_undo_org = 0;
+  g_undo_offs = 0;
+  g_undo_state = 0;
+  
+  mem_gen_sz=26;
+  mem_gen_cfg = alloc(mem_gen_sz);
+  memset(mem_gen_cfg,128,mem_gen_sz);
+
+  cfgp_reset  = mem_gen_cfg + 0;
+  cfgp_halve  = mem_gen_cfg + 1;
+  cfgp_double = mem_gen_cfg + 2;
+  cfgp_double_norep = mem_gen_cfg + 3;
+  (cfgp_gate =     mem_gen_cfg + 4)[]=g_infthreshdb;
+  (cfgp_fade =     mem_gen_cfg + 5)[]=5;
+  (cfgp_length =   mem_gen_cfg + 6)[]=0;
+  cfgp_export =    mem_gen_cfg + 7;
+  (cfgp_latch =    mem_gen_cfg + 8)[]=0;
+  (cfgp_clickcnt = mem_gen_cfg + 9)[]=0;
+  (cfgp_vclick =   mem_gen_cfg + 10)[]=0;
+  cfgp_xfade =     mem_gen_cfg + 11;
+  (cfgp_offs =     mem_gen_cfg + 12)[]=0;
+  (cfgp_sync =     mem_gen_cfg + 13)[]=0;
+  cfgp_playall =   mem_gen_cfg + 14;
+  cfgp_playsel =   mem_gen_cfg + 15;
+  (cfgp_link =     mem_gen_cfg + 16)[]=0;
+  cfgp_recsel =    mem_gen_cfg + 17;
+  cfgp_playstopsel = mem_gen_cfg + 18;
+  (cfgp_latchsel = mem_gen_cfg + 19)[]=0;
+  cfgp_clearsel   = mem_gen_cfg + 20;
+  cfgp_tog_latchsel = mem_gen_cfg + 21;
+  cfgp_tog_hdscope  = mem_gen_cfg + 22;
+  cfgp_tog_latchbar = mem_gen_cfg + 23;
+  (cfgp_latchbar = mem_gen_cfg + 24)[]=1;
+  (cfgp_hdscope  = mem_gen_cfg + 25)[]=0;
+
+  // Notas por defecto para la pedalera (canal MIDI 1), editables en la UI.
+  // Coinciden con las plantillas S8_1/S8_2 del firmware del Nano.
+  cfgp_reset[] = 65;        // kill
+  cfgp_halve[] = 63;        // halve
+  cfgp_double[] = 62;       // double
+  cfgp_playall[] = 64;      // play all
+  cfgp_recsel[] = 60;       // rec/overdub selected
+  cfgp_playstopsel[] = 61;  // play/stop selected
+  cfgp_clearsel[] = 59;     // clear selected (pulsacion larga SW5)
+  cfgp_tog_latchsel[] = 56; // activar/desactivar latch sel (al desactivar ejecuta lo pendiente)
+  cfgp_tog_hdscope[] = 57;  // half/double/x-fade: todas / pista seleccionada
+  cfgp_tog_latchbar[] = 58; // latch: siguiente compas / vuelta de cada pista
+  
+  mem_gen_names = alloc(mem_gen_sz);
+  memset(mem_gen_names,"",mem_gen_sz);
+  mem_gen_names[0] = "kill";
+  mem_gen_names[1] = "halve";
+  mem_gen_names[2] = "double";
+  mem_gen_names[3] = "double\nno rep";
+  mem_gen_names[4] = "init\nrec\ngate";
+  mem_gen_names[7] = "add to\nproject";
+  mem_gen_names[11] = "x-fade";
+  mem_gen_names[14] = "play all";
+  mem_gen_names[15] = "rec/play\nsel";
+  mem_gen_names[17] = "rec/ovd\nsel";
+  mem_gen_names[18] = "play/stop\nsel";
+  mem_gen_names[20] = "clear\nsel";
+  mem_gen_names[21] = "latch sel";
+  mem_gen_names[22] = "half/dbl\nall";
+  mem_gen_names[23] = "latch\nbar";
+  
+  mem_gen_order = alloc(15);
+  mem_gen_order[0]=1;
+  mem_gen_order[1]=2;
+  mem_gen_order[2]=3;
+  mem_gen_order[3]=11;
+  mem_gen_order[4]=14;
+  mem_gen_order[5]=15;
+  mem_gen_order[6]=17;
+  mem_gen_order[7]=18;
+  mem_gen_order[8]=20;
+  mem_gen_order[9]=7;
+  mem_gen_order[10]=0;
+  mem_gen_order[11]=21;
+  mem_gen_order[12]=22;
+  mem_gen_order[13]=23;
+  mem_gen_order[14]=-1; // end marker
+  
+  mem_stlist = alloc(g_nchan * st_num);
+
+  g_inject_midinote = 0;
+
+  g_inactive_blockcnt=0;  
+  g_active_mask = 0; 
+  g_offs = 0;
+  g_length = 0;
+  g_pos = 0;
+  g_phase = 0;
+  g_tempo_cur = 120;
+  g_ts_num_cur = 4;
+  g_beat_samps = srate * 0.5;
+  g_grid_u = max((g_beat_samps * g_ts_num_cur)|0, 1);
+  g_ui_ver = 0;
+  g_ui_drawn_ver = -1;
+  g_latchbar = 1;
+  g_hdscope = 0;
+  g_bar_last = -9999;
+  g_bar_pend = 0;
+  g_gate_idx = -1;
+  g_firstrec = 0;
+  g_recstart_gate=0;
+  g_prevent_processing = 0; // &1=gate, &2=sync mode
+  g_chan_selected = -1; // currently selected channel
+  g_lastmsg = -1;
+  g_fb_sel = -1;   // ultimo valor enviado por CC 100 (feedback pedalera)
+  g_fb_state = -1; // ultimo valor enviado por CC 101
+  g_rec_empty_mask = 0; // bit i: la pista i empezo a grabar estando vacia
+  g_latch_pending_mask = 0; // bit i: la pista i tiene una accion encolada para el latch
+  g_resolver_idx = -1; // pista resuelta por resolver_latchsel()
+  g_lpos_dirty = 1; // hay que iniciar el seguimiento de vueltas al encolar latch
+  g_latch_seen = 0; // bit i: la pista i ya dio una vuelta desde que hay latch pendiente
+  g_latch_todo_track = -1; // pista a esperar para half/double encolado (-1 = todas)
+  g_samplesblock = 512; // se actualiza en @block
+  g_phase_off = 0; // desplazamiento de fase por repeticiones de region (compases)
+  g_prev_raw = 0; // ultima play_position cruda vista (muestras)
+  g_prev_playing = 0; // el bloque anterior estaba reproduciendo?
+  g_prev_samplesblock = 0; // muestras del bloque anterior
+  
+  // note1/note2: rec y play por pista (los botones globales 60/61 redirigen a
+  // la pista seleccionada). note3: seleccion de pista 1..8 = notas 66..73,
+  // para que S8_1 use 66..69 (pistas 1..4) y S8_2 use 70..73 (pistas 5..8).
+  <? loop(x=0;a=36; nch, 
+      printf("ch%d.init(%d,%d,%d,%d);\n",x+1,x,a,a+1,66+x);
+      a+= x==1 ||x==4 || x==6? 3 : 2;
+      x+=1;
+     )
+   ?>
+);
+
+@slider
+cfgp_sync[] != floor(g_slider_sync+0.5) ? (
+  cfgp_sync[] = floor(g_slider_sync+0.5);
+  sync_modo_cambiado();
+);
+
+(cfgp_clickcnt[]|0) != (g_slider_click_cnt|0) ? (
+  cfgp_clickcnt[] = g_slider_click_cnt|0;
+);
+
+recalc_fades();
+
+@serialize
+function doconf() local(i,s) (
+  i=mem_stlist;
+  loop(g_nchan,
+    file_var(0,i[st_monmode]);
+    i+=st_num;
+  );
+  
+  s=mem_gen_sz; // safe to increase mem_gen_sz without breaking compat
+  file_var(0,s);
+
+  i=0;
+  loop(s,
+    file_var(0,i < mem_gen_sz ? mem_gen_cfg[i] : 0);
+    i+=1;
+  );
+  
+  i = mem_stlist;
+  loop(g_nchan,
+    file_var(0,i[st_note1]);
+    file_var(0,i[st_note2]);
+    file_var(0,i[st_note3]);
+    i+=st_num;
+  );
+  
+  file_avail(0) != 0 ? (
+    i = mem_stlist;
+    loop(g_nchan,
+      file_var(0,i[st_note4]);
+      i+=st_num;
+    );  
+  );
+
+  loop(x=0;3, // st_rdc, st_div, st_fade_size
+    file_avail(0) != 0 ? (
+      i = mem_stlist;
+      loop(g_nchan,
+        file_var(0,i[st_rdc+x]);
+        i+=st_num;
+      );
+    );
+    x+=1;
+  );
+
+  file_avail(0)>=0 ? ( // is reading config
+    updatechfromrec();
+    g_slider_sync = cfgp_sync[];
+    g_latchmode = cfgp_latch[];
+    g_latchselmode = cfgp_latchsel[];
+    g_latchmode ? (cfgp_latchsel[] = g_latchselmode = 0);
+    g_latchbar = cfgp_latchbar[] ? 1 : 0;
+    g_hdscope = cfgp_hdscope[] ? 1 : 0;
+    g_slider_click_cnt = cfgp_clickcnt[]|0;
+    last_w=0;
+  );
+);
+doconf();
+
+@block
+g_peak_decay = 10^(-samplesblock/srate*10);
+g_samplesblock = samplesblock;
+
+
+g_prevent_processing &= 0xd;
+
+// Cache de tempo/rejilla del proyecto (tempo, ts_num, ts_denom solo son
+// fiables en @block/@sample; @gfx usa estos valores). Si el transporte esta
+// parado y REAPER no entrega tempo/compas validos, se conserva el ultimo
+// valor bueno en vez de caer a 120 BPM (asi vclick no cuenta tiempos mal).
+// g_grid_u = duracion de un compas (ts_num tiempos): rejilla de cuantizacion
+// de la primera grabacion por pista. "length" (click cnt) no la modifica.
+tempo > 0 && ts_denom > 0 && ts_num > 0 ? (
+  g_tempo_cur = tempo;
+  g_ts_num_cur = ts_num;
+  g_beat_samps = srate * 240.0 / (tempo * ts_denom);
+  g_grid_u = max((g_beat_samps * ts_num)|0, 1);
+);
+
+g_syncmode = cfgp_sync[];
+g_syncmode ? (
+  g_offs = 0;
+  g_raw_phase = floor(play_position*srate + 0.5);
+  (play_state&1) ? (
+    g_inactive_blockcnt = 0;
+    g_prev_playing ? (
+      // Repeticion de region (salto atras de compases enteros): la fase sigue
+      // contando; cualquier otro salto (seek) reengancha con el transporte.
+      g_expected_raw = g_prev_raw + g_prev_samplesblock;
+      g_jump = g_expected_raw - g_raw_phase;
+      (g_jump > 0 && jump_es_compas(g_jump)) ? (
+        g_phase_off += g_jump;
+      ) : (abs(g_raw_phase - g_expected_raw) > 1 ? (
+        g_phase_off = 0;
+      ));
+    ) : (
+      // Arranque de reproduccion: si el cursor no se movio (p. ej. sync
+      // playback reanudando) conservar el desplazamiento; si se movio, seguir
+      // la posicion nueva del transporte.
+      abs(g_raw_phase - g_prev_raw) > 2 ? g_phase_off = 0;
+    );
+    // Fase maestra (muestras, entera) tomada del transporte + repeticiones.
+    g_phase = g_raw_phase + g_phase_off;
+    // Frontera de compas del proyecto (ts_num tiempos por compas).
+    ts_num > 0 && tempo > 0 ? (
+      g_bar_now = floor(beat_position / ts_num);
+      g_bar_pend = (g_bar_last != -9999 && g_bar_last != g_bar_now);
+      g_bar_last = g_bar_now;
+    );
+    g_prev_playing = 1;
+    g_prev_raw = g_raw_phase;
+    g_prev_samplesblock = samplesblock;
+  ) : (
+    g_syncmode == 2 ? (
+      // Sync playback detenido: congelar en la posicion del transporte. Si el
+      // cursor se movio estando parado, reenganchar con la posicion nueva.
+      abs(g_raw_phase - (g_prev_raw + g_prev_samplesblock)) > 2 ? g_phase_off = 0;
+      g_phase = g_raw_phase + g_phase_off;
+      g_prevent_processing |= 2;
+      g_prev_playing = 1;
+      g_prev_raw = g_raw_phase;
+      g_prev_samplesblock = 0;
+    ) : (
+      g_phase_off = 0;
+      g_prev_playing = 0;
+      g_prev_raw = g_raw_phase;
+      g_prev_samplesblock = 0;
+    );
+    g_bar_last = -9999;
+    g_bar_pend = 0;
+  );
+) : (
+  g_bar_last = -9999;
+  g_bar_pend = 0;
+  g_phase_off = 0;
+  g_prev_playing = 0;
+  g_prev_samplesblock = 0;
+);
+
+// Sin pistas activas (tras el fade-out) se para el reloj de fase y todos los
+// loops quedan rebasados a posicion 0, para que al reanudar arranquen juntos
+// desde el principio (igual que Super8 en free / sync project detenido).
+g_syncmode==0 || (!(play_state&1) && g_syncmode != 2) ? (
+  g_active_mask==0 ? (
+    <? loop(i=0;nch, printf("%s ch%d.fpos2 > 0.0001\n",i?"||":"",i+1); i+=1; );
+       printf("? g_inactive_blockcnt=0;\n"); ?>
+    g_inactive_blockcnt < 2 ? (
+      g_inactive_blockcnt += 1;
+    ) : (
+      g_phase = 0;
+      g_phase_off = 0;
+      g_bar_last = -9999;
+      g_bar_pend = 0;
+      g_tmp_lp = mem_stlist;
+      loop(g_nchan,
+        g_tmp_lp[st_len] > 0 && !g_tmp_lp[st_first] ? (
+          g_tmp_lp[st_org] = 0;
+          g_tmp_lp[st_lpos] = -1;
+        );
+        g_tmp_lp += st_num;
+      );
+      g_lpos_dirty = 1;
+      g_latch_seen = 0;
+    );
+  ) : g_inactive_blockcnt=0;
+);
+
+sidx=0;
+nextmsg_offs=-1;
+g_inject_midinote >= 1024 ? (
+  nextmsg_offs = 0;
+  nextmsg_1=0x90;
+  nextmsg_2=g_inject_midinote;
+  nextmsg_3=127;
+  g_inject_midinote=0;
+) : (
+  midirecv(nextmsg_offs,nextmsg_1,nextmsg_2,nextmsg_3) ? midisend(nextmsg_offs,nextmsg_1,nextmsg_2,nextmsg_3);
+);
+
+function onblock()
+  instance(rec peak_in monmode_sel monmode idx)
+  global(g_peak_decay st_peak_in st_len srate last_w g_length)
+(
+  rec[st_peak_in] = peak_in;
+  peak_in *= g_peak_decay;
+  monmode_sel = monmode >= 2 || is_chan_selected(idx);
+  this.rev_state == 0 || !g_length ? (
+    this.rev_requested && atomic_exch(this.rev_state=0,this.rev_requested) ? (
+      this.rev_state &= 1;
+      this.rev_pos = -1;
+    );
+  );
+  this.rev_state !== 0 ? last_w=-1; // force redraw if reversing this block
+);
+
+<? loop(x=0;nch, printf("ch%d.onblock();\n",x+=1)) ?>
+
+(g_click_int = (cfgp_clickcnt[]|0)) > 0 ?( 
+  g_click_lenspls = (0.01*srate)|0;
+  g_click_fadesz = (0.0041*srate)|0;
+  g_click_fadesz_i = 1/g_click_fadesz;
+);
+
+i_srate = 1.0/srate;
+
+send_feedback();
+
+@sample
+
+// Latch selectivo: devuelve 1 si el mensaje es una accion de transporte que
+// debe esperar al siguiente ciclo (rec/play/stop por pista y play all/stop all).
+// La seleccion (sel), reverse, half/double y kill se manejan fuera de esta cola.
+function esTransporteSel(m2) local(i p r)
+(
+  r = 0;
+  m2 == cfgp_recsel[] || m2 == 1024+cfgp_recsel ||
+  m2 == cfgp_playstopsel[] || m2 == 1024+cfgp_playstopsel ||
+  m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel ||
+  m2 == cfgp_playall[] || m2 == 1024+cfgp_playall ? (
+    r = 1;
+  ) : m2 < 1024 ? (
+    // Notas directas de rec/play por pista (note1/note2).
+    p = mem_stlist;
+    loop(g_nchan,
+      m2 == p[st_note1] || m2 == p[st_note2] ? r = 1;
+      p += st_num;
+    );
+  );
+  r;
+);
+
+// Acciones globales que nunca se encolan en el latch clasico: se ejecutan
+// siempre de inmediato (toggles, clear, kill, undo, half/double, export, xfade).
+function esAccionGlobalInmediata(m2) local(r)
+(
+  r = 0;
+  m2 == cfgp_tog_latchsel[] || m2 == cfgp_tog_hdscope[] || m2 == cfgp_tog_latchbar[] ||
+  m2 == cfgp_clearsel[] || m2 == cfgp_reset[] ||
+  m2 == cfgp_halve[] || m2 == cfgp_double[] ||
+  m2 == cfgp_double_norep[] || m2 == cfgp_export[] || m2 == cfgp_xfade[] ||
+  undo_idx_for_note(m2) >= 0 ? r = 1;
+  r;
+);
+
+// Latch selectivo: resuelve al momento de pulsar la pista seleccionada para
+// rec/overdub selected, play/stop selected y rec/play selected. Devuelve -1 si
+// no hay pista seleccionada (la accion se descarta). Play all y las notas
+// directas de pista se encolan tal cual.
+function resolver_latchsel(m2) local(p r i)
+(
+  r = -1;
+  g_resolver_idx = -1;
+  p = mem_stlist + g_chan_selected*st_num;
+  (m2 == cfgp_recsel[] || m2 == 1024+cfgp_recsel) ? (
+    g_chan_selected >= 0 ? (
+      r = 1024 + p + st_note1;
+      g_resolver_idx = g_chan_selected;
+    );
+  ) : (m2 == cfgp_playstopsel[] || m2 == 1024+cfgp_playstopsel) ? (
+    g_chan_selected >= 0 ? (
+      r = 1024 + p + st_note2;
+      g_resolver_idx = g_chan_selected;
+    );
+  ) : (m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel) ? (
+    g_chan_selected >= 0 ? (
+      r = 1024 + p + st_note1 + (p[st_state] ? 1 : 0);
+      g_resolver_idx = g_chan_selected;
+    );
+  ) : (m2 == cfgp_playall[] || m2 == 1024+cfgp_playall) ? (
+    r = 1024 + cfgp_playall;
+  ) : m2 < 1024 ? (
+    // Nota directa de rec/play de una pista: resolver a pista concreta.
+    p = mem_stlist;
+    i = 0;
+    loop(g_nchan,
+      m2 == p[st_note1] ? (
+        r = 1024 + p + st_note1;
+        g_resolver_idx = i;
+      ) : m2 == p[st_note2] ? (
+        r = 1024 + p + st_note2;
+        g_resolver_idx = i;
+      );
+      p += st_num;
+      i += 1;
+    );
+  );
+  r;
+);
+
+function tonegen(x) (
+  1/*change to 0 for sine*/ ? (
+    x = x - floor(x);
+    4 * (x < 0.25 ? x : x < 0.75 ? 0.5-x : (x-1));
+  ) : sin(x*2*$pi);
+);
+
+function generate_click()
+  local(s, ipl, pos, glen, rec, rf)
+(
+  ipl = 0; pos = 0; glen = 0;
+  cfgp_sync[] != 0 ? (
+    // Sync: click continuo sobre la rejilla del proyecto (g_click_int tiempos).
+    ipl = g_beat_samps;
+    glen = ipl * g_click_int;
+    glen > 0 ? pos = g_phase % glen;
+  ) : (
+    // Free: click sobre la primera pista con loop (pista de referencia).
+    rf = ref_track_idx();
+    rf >= 0 ? (
+      rec = mem_stlist + rf*st_num;
+      glen = rec[st_len];
+      glen > 0 ? (
+        pos = pos_pista(rec);
+        ipl = glen / g_click_int;
+      );
+    );
+  );
+  ipl >= 1 ? (
+    s = pos - floor(pos/ipl)*ipl;
+    s < g_click_lenspls ? (
+      (s < g_click_lenspls - g_click_fadesz ? 1 : ((g_click_lenspls - s)*g_click_fadesz_i)) * (
+        pos < ipl ? tonegen(s*800*i_srate)*1 : tonegen(s*1600*i_srate)*.75
+      );
+    );
+  );
+);
+
+// Ejecucion del latch:
+// - modo barra (g_latchbar) en sync: al cruzar el siguiente compas del proyecto.
+// - modo loop (o sync off): cada accion espera a la vuelta completa de su
+//   pista (contador de vueltas sobre la fase maestra continua). Las acciones
+//   globales (play all, half/double con alcance "all", pistas sin loop) esperan
+//   a que todas las pistas con loop hayan dado al menos una vuelta completa.
+(g_latchbar && cfgp_sync[] != 0) ? (
+  g_bar_pend ? (
+    g_bar_pend = 0;
+    g_latchq_used > 0 || strlen(#latch_todo) > 0 ? (
+      latchq_process();
+      volcar_todo_ahora();
+      recalcular_pendientes();
+    );
+  );
+) : (
+  g_latchq_used > 0 || strlen(#latch_todo) > 0 ? (
+    // Inicio de un ciclo de latch pendiente: reiniciar seguimiento de vueltas.
+    g_lpos_dirty ? (
+      lq_lp = mem_stlist;
+      loop(g_nchan,
+        lq_lp[st_lpos] = -1;
+        lq_lp += st_num;
+      );
+      g_latch_seen = 0;
+      g_lpos_dirty = 0;
+    );
+    lq_did = 0;
+    lq_loops = 0;
+    lq_lp = mem_stlist;
+    lq_i = 0;
+    loop(g_nchan,
+      lq_lp[st_len] > 0 && !lq_lp[st_first] ? (
+        lq_loops |= (1 << lq_i);
+        lq_len = max(lq_lp[st_len], 1);
+        // Contador de vueltas = floor((fase - origen) / largo) + offset para
+        // que nunca valga -1 (centinela de "sin inicializar"). Con la fase
+        // maestra en avance continuo (incluidas las repeticiones de region)
+        // solo crece; cada incremento es una vuelta completa de esta pista.
+        lq_wcnt = floor((g_phase - lq_lp[st_org]) / lq_len) + 1000000;
+        lq_prev = lq_lp[st_lpos];
+        lq_lp[st_lpos] = lq_wcnt;
+        lq_prev < 0 || lq_wcnt < lq_prev ? (
+          // Primera observacion o reinicio de fase: no cuenta como vuelta.
+          (g_latch_seen &= (-1 - (1 << lq_i)));
+        ) : lq_wcnt > lq_prev ? (
+          (g_latch_seen |= (1 << lq_i));
+          lq_did = 1;
+          g_latchq_used > 0 ? latchq_process_track(lq_i);
+        );
+      ) : (
+        lq_lp[st_lpos] = -1;
+        (g_latch_seen &= (-1 - (1 << lq_i)));
+      );
+      lq_lp += st_num;
+      lq_i += 1;
+    );
+    // Acciones globales o de pistas sin loop: cuando todas las pistas con
+    // loop han dado al menos una vuelta (o ya si no hay loops completos).
+    lq_glob = (lq_loops == 0) || ((g_latch_seen & lq_loops) == lq_loops);
+    lq_glob && g_latchq_used > 0 ? (
+      lq_proc = latchq_process_global();
+      lq_proc > 0 ? (lq_did = 1);
+    );
+    // half/double/x-fade encolado: vuelta de la pista seleccionada (alcance
+    // "sel") o vuelta de todas (alcance "all").
+    strlen(#latch_todo) > 0 ? (
+      lq_td = (g_latch_todo_track >= 0 && pista_loop_ok(g_latch_todo_track)) ? g_latch_todo_track : -1;
+      (lq_td >= 0 ? (g_latch_seen & (1 << lq_td)) != 0 : lq_glob) ? (
+        volcar_todo_ahora();
+        lq_did = 1;
+      );
+    );
+    lq_did ? recalcular_pendientes();
+  ) : (
+    g_lpos_dirty = 1;
+  );
+);
+
+while (sidx == nextmsg_offs)
+(
+  nextmsg_1 == 0xb0 ? ( nextmsg_1 = 0x90; nextmsg_2 += 129; ) :
+  nextmsg_1 == 0xc0 ? ( nextmsg_1 = 0x90; nextmsg_2 += 129*2; nextmsg_3=127; );
+
+  nextmsg_1 == 0x90 && nextmsg_3 != 0  ? (
+    (g_latchmode && latchClassicActivo()) ? (
+      // Latch clasico: encola transporte y acciones de pista (con pista
+      // destino). Las acciones globales (toggles, clear, kill, undo,
+      // half/double, export, xfade) se ejecutan siempre de inmediato.
+      esAccionGlobalInmediata(nextmsg_2) ? 0 : (
+        r = resolver_latch(nextmsg_2);
+        r >= 0 ? (
+          latchq_add(nextmsg_1, r, nextmsg_3, g_resolver_idx);
+          recalcular_pendientes();
+        );
+      );
+    ) : (latchSelActivo() && esTransporteSel(nextmsg_2)) ? (
+      // Latch selectivo: solo transporte, resolviendo la pista al pulsar.
+      r = resolver_latchsel(nextmsg_2);
+      r >= 0 ? (
+        latchq_add(nextmsg_1, r, nextmsg_3, g_resolver_idx);
+        recalcular_pendientes();
+      );
+    ) : (
+      // half/double con latch activo se encolan en #latch_todo (abajo);
+      // no deben llegar a chan_onmsg.
+      ((nextmsg_2 == cfgp_halve[] || nextmsg_2 == cfgp_double[]) && hd_latch_activo()) ? 0 :
+      chan_onmsg(nextmsg_1,nextmsg_2,nextmsg_3);
+    );
+    
+    // Acciones globales/undo/clear y toggles: solo con Note On (o CC/PC
+    // convertidos a 0x90 con valor distinto de 0).
+    (nextmsg_1 == 0x90 && nextmsg_3 != 0) ? (
+      r = undo_idx_for_note(nextmsg_2);
+      // Toggles de configuracion: siempre inmediatos (incluido cancelar latch).
+      nextmsg_2 == cfgp_tog_latchsel[] ? toggle_latchsel() :
+      nextmsg_2 == cfgp_tog_hdscope[]  ? toggle_hdscope() :
+      nextmsg_2 == cfgp_tog_latchbar[] ? toggle_latchbar() :
+      // Undo por pista (pulsacion larga en el sel de cada loop).
+      r >= 0 ? (
+        strlen(#mainthread_todo)<100 ? (
+          sprintf(#mt_add, "%d", r);
+          strcat(#mainthread_todo, #mt_add);
+        );
+      ) :
+      nextmsg_2 == cfgp_clearsel[]    ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "c")) :
+      nextmsg_2 == cfgp_reset[]        ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "r")) :
+      (nextmsg_2 == cfgp_halve[] && hd_latch_activo()) ? encolarHalfLatch() :
+      (nextmsg_2 == cfgp_double[] && hd_latch_activo()) ? encolarDoubleLatch() :
+      nextmsg_2 == cfgp_halve[]        ? (hd_algo_valido() ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "h")) : 0) :
+      nextmsg_2 == cfgp_double[]       ? (hd_algo_valido() ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "d")) : 0) :
+      nextmsg_2 == cfgp_double_norep[] ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "D")) :
+      nextmsg_2 == cfgp_export[]       ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "e")) :
+      nextmsg_2 == cfgp_xfade[]        ? (strlen(#mainthread_todo)<100 ? strcat(#mainthread_todo, "x"));
+    );
+      
+    nextmsg_2 < 1024 ? (g_lastmsg = nextmsg_2);
+  );
+  nextmsg_offs=-1;
+  midirecv(nextmsg_offs,nextmsg_1,nextmsg_2,nextmsg_3) ? midisend(nextmsg_offs,nextmsg_1,nextmsg_2,nextmsg_3);  
+);
+
+sidx+=1;
+g_chan_selected >= 0 ? (
+  g_chan_peak = abs(spl(g_chan_selected));
+  g_peakvol = max(g_chan_peak,g_peakvol);
+);
+// Gate de inicio de grabacion (independiente de que haya pista seleccionada).
+(g_prevent_processing & 1) && g_gate_idx >= 0 && g_gate_idx < g_nchan ? (
+  abs(spl(g_gate_idx)) >= g_recstart_gate ? (
+    g_prevent_processing &= 0xe;
+    g_gate_idx = -1;
+  );
+);
+
+<? loop(x=0;nch, printf("spl%d=ch%d.process(spl%d);\n",x,x+1,x);x+=1) ?>
+
+g_prevent_processing===0 ? (
+  g_click_int > 0 && g_active_mask && hay_loops_curso() &&
+  (cfgp_sync[] == 0 || cfgp_sync[] != 2 || (play_state & 1)) ? (
+    <? printf("spl%d",nch+1) ?> = generate_click();
+  );
+
+  // Avance de la fase maestra global (muestras).
+  g_phase += 1;
+);
+
+<? printf("spl%d",nch) ?> = g_chan_selected >= 0 ? spl(g_chan_selected);
+
+@gfx 630 620
+
+get_section('gfx');
+
+// UI escalada 1.5x respecto a Super8 (pantalla 1920x1080 al 150%).
+// Fuente Arial 16 en indice 1; indice 2 se usa para el vclick.
+gfx_setfont(1,"Arial",16);
+actualizar_ref_ui();
+
+function format_note(str, note) //1=CC,2=PC
+(
+  (note%129) == 128 || note >= 129*3 ? (
+    strcpy(str,"OFF");
+    0;
+  ) : (
+    sprintf(str,"%d",note%129);
+    (note/129)|0;
+  );
+);
+
+function draw_button(xpos,ypos, w, h, bordersz)
+(
+  gfx_rect(xpos,ypos,w,h);
+  bordersz > 0 ? (
+    gfx_set(1,1,1);
+    gfx_rect(xpos,ypos,bordersz,h);
+    gfx_rect(xpos+bordersz,ypos,w-bordersz*2,bordersz);
+    gfx_rect(xpos+w-bordersz,ypos,bordersz,h);
+    gfx_rect(xpos+bordersz,ypos+h-bordersz,w-bordersz*2,bordersz);
+  );
+);
+
+function mouse_in(xpos,ypos,w,h) (
+  mouse_x>=xpos && mouse_x <= xpos+w && 
+    mouse_y>=ypos && mouse_y <= ypos+h;
+);
+
+function draw_speaker(xpos, ypos, w)
+(
+  xpos -= w*.5;
+  gfx_line(xpos,ypos-w*.35,xpos+w*.4,ypos-w*.35);
+  gfx_line(xpos,ypos-w*.35,xpos,ypos+w*.35);
+  gfx_line(xpos,ypos+w*.35,xpos+w*.4,ypos+w*.35);
+  gfx_line(xpos+w*.4,ypos-w*.35,xpos+w*.4,ypos+w*.35);
+  
+  gfx_line(xpos+w*.4,ypos-w*.35,xpos+w*.8,ypos-w*.7);
+  gfx_line(xpos+w*.4,ypos+w*.35,xpos+w*.8,ypos+w*.7);
+
+  gfx_line(xpos+w*.8,ypos-w*.7,xpos+w*.8,ypos+w*.7);
+  
+);
+
+// draws it right-aligned to xpos, returns width used
+function draw_value_tweaker(xpos,ypos,midimem,draw, lbl)
+  local(t w tw th do_overlay cap_cnt rec2 ov)
+(          
+  w = 38;
+  xpos < 0 ? xpos = (-xpos)-w;
+  cap_mode == midimem ? (
+    t = (mouse_y-cap_last_y)/4;
+    lbl == "RDC" ? (
+      t ? (
+        cap_last_y = mouse_y;
+        midimem[0] = min(max(midimem[0]-t*(.1*4),0),500);
+        rec2 = get_linked_rec(((midimem-mem_stlist)/st_num)|0);
+        rec2 >= 0 ? (
+          rec2[st_rdc]=midimem[0];
+          lastchanlink |= (1<<40); // trigger redraw
+        );
+        updatechfromrec();
+        draw=1;
+      );
+    ) : lbl == "div" ? (
+      (tw=(t|0)) ? (
+        cap_last_y = mouse_y - (t - tw)*4;
+        t = min(max(midimem[0] - tw,1),64);
+        midimem[0] != t ? (
+          midimem[0] = t;
+          updatechfromrec();
+          draw=1;
+          lastchanlink |= (1<<40); // trigger redraw
+        );
+      );
+    ) : lbl == "fad" ? (
+      (tw=-(t|0)) ? (
+        cap_last_y = mouse_y - (t + tw)*4;
+        t = max(midimem[0],0);
+        t==0 && tw > 0 ? t = 1/16;
+        tw > 0 ? ( t >= 2 ? t+=1 : t*=2; ) : ( t<2 ? t/=2 : t -= 1 );
+        t < 1/16 ? t=0;
+        t > 32 ? t=32;
+        midimem[0] != t ? (
+          midimem[0] = t;
+          lm = get_linked_rec((midimem-mem_stlist)/st_num);
+          lm >= 0 ? lm[st_fade_size] = midimem[0];
+          updatechfromrec();
+          draw=1;
+          lastchanlink |= (1<<40); // trigger redraw
+        );
+      );
+    ) : (
+      (tw=(t|0)) ? (
+        cap_last_y = mouse_y - (t - tw)*4;
+        t = (t = (midimem[0]%129) - tw) < 0 ? 128 : t > 128 ? 0 : t;
+        (midimem[0]%129) != t ? (
+          midimem[0] =  (midimem[0] >= 129*3 ? 0 : midimem[0] - (midimem[0]%129)) + t;
+          updatechfromrec();
+          draw=1;
+          cap_cnt += 1;
+        );
+      );
+      !(mouse_cap&2) && !cap_cnt ? (
+        (last_mouse_cap&4) ? (
+          g_lastmsg>=0 ? midimem[0] = g_lastmsg;
+        ) : (
+          midimem[0] = (midimem[0]%129)==128 ? 0 : (midimem[0]+129)%(129*4);
+        );
+        updatechfromrec();
+        draw=1;
+      );
+    );
+  );
+  cap_mode == 0 &&  mouse_in(xpos,ypos,w,40) ? (
+    (mouse_cap & 1) && !(last_mouse_cap&1) ? (  
+      midimem >= mem_stlist && midimem < mem_stlist+st_num*g_nchan ? (
+        t = (midimem-mem_stlist)%st_num;
+        t == st_note1 || t == st_note2 || t == st_note4 ? (
+          t != st_note4 || g_latchmode ? (
+            g_inject_midinote = 1024+midimem;
+          ) : (
+            t = ((midimem-mem_stlist)/st_num)|0;
+            <? loop(x=0;nch, printf("t == %d ? ch%d.reverse() :\n",x,x+1); x+=1;) ?> 0;
+          );
+        ) : t == st_fade_size ? (
+          midimem[0] = midimem[0] ? -midimem[0] : 1;
+          lm = get_linked_rec((midimem-mem_stlist)/st_num);
+          lm >= 0 ? lm[st_fade_size] = midimem[0];
+          updatechfromrec();
+          draw=1;
+          lastchanlink |= (1<<40); // trigger redraw
+        );
+      );
+    ) : (mouse_cap & 2) && !(last_mouse_cap&2) ? (
+      cap_mode = midimem;
+      cap_cnt = 0;
+      cap_last_y = mouse_y;
+    );
+  );
+  draw ? (
+    t=midimem[0];
+    ov=0;
+    gfx_set(.35);
+    gfx_rect(xpos,ypos,w,40);
+    lbl == "RDC" ? (
+      t=floor(t*10)*.1;
+      t = t<0.1 ? "0mS" : sprintf(#str, t<10?"%.1f":"%d",t);
+    ) : lbl == "fad" ? (
+      t >= 1 ? (
+        t=sprintf(#,"%d",t);
+      ) : t > 0 ? (
+        t=sprintf(#,"1/%d",ceil(1/t));
+      ) : t="off";
+    ) : (
+      (do_overlay=format_note(#str,t)) ? (
+        do_overlay = do_overlay==1?"CC":"PC";
+        gfx_measurestr(do_overlay,tw,th);
+        gfx_y=ypos + 2;
+        gfx_x=xpos + max(0,(w-tw)*.5);
+        do_overlay=="CC" ? gfx_set(0.9,.5,.2) : gfx_set(0.5,.5,.9);
+        gfx_drawstr(do_overlay);
+        ov=1;
+      );
+      t=#str;
+    );
+    gfx_measurestr(t,tw,th);
+    gfx_y = lbl ? ypos + 40 - th - 2 :
+      (ov ? ypos + 40 - th - 2 : ypos + (40-th)*.5);
+    gfx_x = xpos + max(0,(w-tw)*.5);
+    gfx_set(0.1);
+    gfx_drawstr(t);
+    lbl ? (
+      !ov ? (
+        gfx_set(.5);
+        gfx_measurestr(lbl,tw,th);
+        gfx_x=xpos+(w-tw)*.5;
+        gfx_y=ypos+2;
+        gfx_drawstr(lbl);
+      );
+    );
+  );
+  w;
+);
+
+function draw_waveform(xpos,ycent,w,amp,start_offs,bptr,srclen,chan_idx)
+  local(minv,maxv, i,v, di, dbptr z0 z0e z1 z1e z2 z2e)
+(
+  bptr += start_offs;
+  <? 
+    0 /*enable this if you want to show/debug zeroing logic*/ ? printf("z2e = 0;") :
+    loop(i=0; nch,
+      printf("chan_idx == %d ? ( (z2e = ch%d.need_zero)>0 ? ( 
+                  z0 = ch%d.nz_0; z0e = ch%d.nz_0e;
+                  z1 = ch%d.nz_1; z1e = ch%d.nz_1e;
+                  z2 = ch%d.nz_2;
+                )) %s\n",i,i+1,i+1,i+1,i+1,i+1,i+1,
+                i == nch-1 ? ";" : ":");
+                i+=1; 
+      );
+  ?>
+  z2e > 0 ? (
+    z0 += start_offs; z1 += start_offs; z2 += start_offs;
+    z0e += start_offs; z1e += start_offs; z2e += start_offs;
+  );
+  minv=100;
+  maxv=-100;
+  i=xpos|0;
+  dbptr = 1;
+  while (srclen > 100000) ( srclen*=0.5; dbptr *= 2.0; );
+  di = w / srclen;
+  ycent|=0;
+  loop(srclen,
+    v = z2e <= 0 || (
+        (bptr < z0 || bptr >= z0e) &&
+        (bptr < z1 || bptr >= z1e) &&
+        (bptr < z2 || bptr >= z2e)) ? bptr[0] : 0;
+    minv=min(v,minv);
+    maxv=max(v,maxv);
+    bptr+=dbptr;
+    v=0|(i+=di);
+    v>xpos ? (
+      gfx_line(xpos=v,ycent+amp*max(min(minv,1),-1),v,ycent+amp*max(min(maxv,1),-1),0);
+      minv=100; maxv=-100;
+    );
+  );
+);
+
+function draw_topbar_button(xp, yp, str)
+  instance(w,h,x,y)
+  globals(gfx_x,gfx_y)
+(
+  gfx_measurestr(str, w, h);
+  x=xp;
+  y=yp;
+  w+=4;
+  h+=4;
+  gfx_set(.5,.7,1);
+  gfx_line(x,y,x+w,y);
+  gfx_line(x+w,y,x+w,y+h);
+  gfx_line(x,y+h,x+w,y+h);
+  gfx_line(x,y,x,y+h);
+  h+=1;
+  w+=1;
+  gfx_x=xp+3; gfx_y=yp+2;
+  gfx_drawstr(str);
+  gfx_x = xp+w;
+);
+
+function hit_topbar_button(xp,yp,cm)
+  instance(w,h,x,y)
+  globals(cap_mode, cap_last_y)
+(
+  xp>=x&&yp>=y&&xp<x+w&&yp<y+h ? (
+    cap_last_y = yp;
+    cap_mode=cm;
+  );
+);
+
+function load_file(filename, channel) local(fh nch sr len rec rec2 buf buf2 v i nlen k u org)
+(
+  rec = mem_stlist + st_num * channel;
+  buf = rec[st_buf];
+  g_undo_chan == channel ? (g_undo_valid = 0);
+
+  rec2 = (channel & 1) == 0 ? get_linked_rec(channel) : -1;
+  buf2 = rec2 >= 0 ? rec2[st_buf] : -1;
+
+  (fh = file_open(filename)) >= 0 ? (
+    // REAPER 6.29+ will take nch='rqsr' sr>0 as a hint for desired samplerate
+    file_riff(fh, nch='rqsr', sr=srate) > 0 ? (
+      len = min((file_avail(fh) / nch)|0,g_maxlen);
+      len > 0 ? (
+        nlen = len;
+        u = 1;
+        cfgp_sync[] != 0 ? (
+          // Sync: cuantizar el archivo a la rejilla del proyecto.
+          u = max(grid_sync_len(), 1);
+          k = floor((len + u*0.5) / u)|0;
+          k < 1 ? k = 1;
+          nlen = min(k * u, g_maxlen);
+        );
+
+        // load samples, if channel is even and linked, load to second channel too
+        i=0;
+        loop(len,
+          file_var(fh,v);
+          buf[i]=v;
+          nch>1 ? ( 
+            file_var(fh,v);
+            nch>2 ? loop(nch-2,file_var(fh,0));
+          );
+          buf2 >= 0 ? buf2[i]=v;
+          i+=1;
+        );
+        // Completar hasta el largo final con repeticiones del archivo.
+        len > 0 ? while (len < nlen) ? (
+          k = min(nlen - len, len);
+          memcpy(buf + len, buf, k);
+          buf2 >= 0 ? memcpy(buf2 + len, buf2, k);
+          len += k;
+        );
+        cfgp_sync[] == 0 ? (
+          hay_loops() ? (org = g_phase) : (g_phase = 0; org = 0);
+        ) : (
+          org = floor(g_phase / u) * u;
+        );
+        rec[st_offs] = 0;
+        rec[st_len] = nlen;
+        rec[st_org] = org;
+        rec[st_first] = 0;
+        rec[st_soff] = 0;
+        rec[st_lpos] = -1;
+        rec[st_dirty] = max(rec[st_dirty], nlen);
+        rec[st_state]==0 ? setstate_for_rec(rec, 1);
+        rec2 >= 0 ? (
+          rec2[st_offs] = 0;
+          rec2[st_len] = nlen;
+          rec2[st_org] = org;
+          rec2[st_first] = 0;
+          rec2[st_soff] = 0;
+          rec2[st_lpos] = -1;
+          rec2[st_dirty] = max(rec2[st_dirty], nlen);
+          rec2[st_state]==0 ? setstate_for_rec(rec2, 1);
+        );
+        g_ui_ver += 1;
+      );
+    );
+    file_close(fh);
+  );
+);
+
+function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
+  mx my mw t nrows lx ly wantr ty tw th rec2 wl gh
+  now lasthalve lastlen lastoffs col xpos dropfile)
+(
+  force_redraw = gfx_w != last_w || gfx_h != last_h ||
+    lasthalve != cfgp_fade[] || lastlen != g_length ||
+    lastoffs != g_offs || lastchanlink != cfgp_link[] ||
+    g_ui_drawn_ver != g_ui_ver;
+  lasthalve = cfgp_fade[];
+  lastlen = g_length;
+  lastoffs = g_offs;
+  lastchanlink = cfgp_link[];
+  g_ui_drawn_ver = g_ui_ver;
+
+  gap = 5;
+  rowsize = 4;
+  gh = 90; // altura de los botones globales de colores
+  xpos = (ixpos += 3);
+  w=(gfx_w - ixpos - gap*(rowsize-1))/rowsize;
+  // Reservar abajo: barra de estado (24) + 2 filas de globales + gaps.
+  w=min(w, (gfx_h - ypos - 24 - 2*gh - gap*3)/2);
+
+  h=(w|=0);
+  mw = (w*.2)|0;
+  col=i=0;
+  rec = mem_stlist;
+  now=time_precise();
+
+  gfx_getdropfile(0, dropfile=#) ? (
+    gfx_getdropfile(-1);
+    force_redraw = 1;
+  ) : (
+    dropfile = 0;
+  );
+
+  loop(g_nchan,
+    mx = xpos + w - mw - gap;
+    my = ypos+gap;
+
+    dropfile && mouse_in(xpos,ypos,w,h) ? load_file(dropfile, i);
+
+    !cap_mode && (mouse_cap&1) && !(last_mouse_cap&1) ? (
+      w > 120 &&
+        (!(i&1) ? mouse_in(xpos+w-15, my+mw+2, 15+gap-1, 15) :
+          mouse_in(xpos, my+mw+2, 18, 15)) ? (
+        cfgp_link[] ~= 1<<(i>>1);
+      ) : mouse_in(xpos, ypos, w, h) ? (
+        g_chan_selected=i;
+      );
+    );
+
+    mode = rec[st_state];
+    mode ? (
+      gfx_set(mode==2 ? 1 : 0.25,mode==1?1:0.25, 0.25);
+    ) : (
+      rec[st_dirty] ? gfx_set(0.3,0.3,0.4) : gfx_set(0.25);
+    );
+    is_chan_selected(i) ? mode|=8;
+    rec[st_dirty] ? mode|=16;
+    g_latch_pending_mask & (1<<i) ? mode |= 1<<20; // accion encolada: parpadeo amarillo
+    mode |= rec[st_monmode] << 8;
+    rec[st_first] ? mode |= 1<<30 : 0;
+  
+    force_redraw || rec[st_lastd] != mode ||
+      ((mode&2) && now>rec[st_lastpkupd]+0.5) ||
+      ((mode&(1<<20)) && now>rec[st_lastpkupd]+0.25) ? (
+      rec[st_lastd] = mode;
+      rec[st_lastpkupd]=now;
+      draw_button(xpos,ypos,w,h, mode&8 ? 3 : 0);
+
+      gfx_set(1,1,1);
+      gfx_x = xpos + 12;
+      gfx_y = ypos + 12;
+      gfx_printf("%d",i+1);    
+
+      gfx_set(0.5);
+      w > 120 && rec[st_dirty] && rec[st_len] > 0 ?
+        draw_waveform(xpos+gap,ypos+h*.5,w-2*gap,h*.25, rec[st_buf], rec[st_offs], rec[st_len], i);
+
+      rec[st_monmode]==0 ? (
+        gfx_set(0.2)
+      ) : rec[st_monmode]==1 ? (
+        (mode&8) ? gfx_set(0.3,0.3,1.0) : gfx_set(0.3,0.3,0.7)
+      ) : (
+        gfx_set(0.9,0.8,0);
+      );
+
+      gfx_rect(mx,my,mw,mw);
+      
+      rec[st_monmode] == 0 ? (
+        gfx_set(0);
+      ) : (
+        rec[st_monmode]==2 || (mode&8) ? (
+          gfx_set(1,1,1, 1);
+        ) : (
+          gfx_set(1,1,1, .25);
+        );
+      );
+      draw_speaker(mx+mw/2,my+mw/2,mw/2);    
+        
+      rec[st_monmode] == 0 ? (
+        gfx_set(0);
+        gfx_line(mx,my,mx+mw,my+mw);
+        gfx_line(mx+mw,my,mx,my+mw);
+      );      
+      
+      // Latch selectivo: recuadro amarillo parpadeante si hay accion encolada.
+      (mode & (1<<20)) && (((now*4)|0)&1) ? (
+        gfx_set(1,0.85,0);
+        gfx_rect(xpos,ypos,w,4);
+        gfx_rect(xpos,ypos+h-4,w,4);
+        gfx_rect(xpos,ypos,4,h);
+        gfx_rect(xpos+w-4,ypos,4,h);
+      );
+         
+      wantr=1;
+    ) : (
+      wantr=0;
+    );
+    t = mem_stlist + i*st_num;
+    lx = xpos + w - gap;
+    ly = ypos+h-40-gap;
+    w > 134 ? ( lx -= draw_value_tweaker(-lx,ly,t + st_note3,wantr, "sel") + gap; );
+    lx -= draw_value_tweaker(-lx,ly,t + st_note2,wantr, rec[st_state] == 1 ? "stp" : "ply") + gap;
+    lx -= draw_value_tweaker(-lx,ly,t + st_note1,wantr, rec[st_state] == 2 && !rec[st_first] ? "ply" : "rec") + gap;
+    
+    lx = -mx+gap;
+    lx += draw_value_tweaker(lx,my,t + st_rdc, wantr, "RDC") + gap;
+    w > 135 ? lx += draw_value_tweaker(lx,my,t + st_div, wantr, "div") + gap;
+    w > 180 ? lx += draw_value_tweaker(lx,my,t + st_fade_size, wantr, "fad") + gap;
+
+    w > 180 ? (
+      lx = xpos+gap;
+      lx -= draw_value_tweaker(xpos+gap,ly,t + st_note4,wantr, "rev") + gap;    
+    );
+
+    (mouse_cap&2) && !(last_mouse_cap&2) && !cap_mode && mouse_in(mx,my,mw,mw) ? (
+      rec[st_monmode] = (rec[st_monmode]+1)%3;
+      rec2 = get_linked_rec(i);
+      rec2 >= 0 ? rec2[st_monmode] = rec[st_monmode];
+      updatechfromrec();
+      sliderchange(-1);
+    );
+    
+    g_curpk = (max(min(log10(rec[st_peak_in]) * 20,0),-68) * w * (1/68) + w);
+    g_curpk = g_curpk > (10^-5) && g_curpk<5 ? 5 : (g_curpk|0);
+    
+    gfx_set(0);
+    gfx_rect(xpos-3,ypos,3,w-g_curpk);
+    gfx_set(.75,.75,0);
+    gfx_rect(xpos-3,ypos+w-g_curpk,3,g_curpk);
+    
+    (i&1) && w > 120 ? (
+      gfx_set(0.35);
+      ty=my+mw+gap;
+      gfx_rect(xpos-24,ty,18,12);
+      gfx_rect(xpos,ty,18,12);
+      get_linked_rec(i) >= 0 ? (
+        gfx_set(0.75);
+        gfx_rect(xpos-21,ty,36,3);
+        gfx_rect(xpos-24,ty,3,12);
+        gfx_rect(xpos+15,ty,3,12);
+        gfx_rect(xpos-21,ty+9,36,3);
+      ) : (
+        gfx_set(0.0);
+        gfx_rect(xpos-6,ty,3,12);
+      );
+    );
+
+    i+=1;
+    rec += st_num;
+    xpos += w + gap;
+    (col+=1)>=rowsize ? (
+      xpos = ixpos;
+      ypos += h + gap;
+      col=0;
+    );
+  );
+
+
+  // Botones globales: 14 acciones en 7 columnas x 2 filas.
+  rowsize = 7;
+  col = 0;
+  w = (gfx_w - ixpos - gap*6) / 7;
+  h = gh;
+  t=0;
+  ypos <= gfx_h - 24 - h ? while ((i=mem_gen_order[t])>=0)
+  (
+    force_redraw ? (
+      i == 1  ? gfx_set(0.0, 0.5, 0.6) :
+      i == 2  ? gfx_set(0.0, 0.6, 0.5) :
+      i == 3  ? gfx_set(0.0, 0.6, 0.4) :
+      i == 7  ? gfx_set(0.7, 0.6, 0.7) :
+      i == 11 ? gfx_set(0.0, 0.5, 0.5) :
+      i == 14 ? gfx_set(0.0, 0.7, 0.0) :
+      i == 15 ? gfx_set(0.9, 0.7, 0.0) :
+      i == 17 ? gfx_set(0.8, 0.3, 0.0) :
+      i == 18 ? gfx_set(0.0, 0.5, 0.8) :
+      i == 20 ? gfx_set(0.6, 0.3, 0.0) :
+      i == 21 ? gfx_set(0.55, 0.35, 0.0) :
+      i == 22 ? gfx_set(0.4, 0.3, 0.55) :
+      i == 23 ? gfx_set(0.25, 0.45, 0.45) :
+                gfx_set(0.5, 0.0, 0.0);
+
+      draw_button(xpos,ypos,w,h,0);
+      gfx_set(1);
+      i == 11 ? (
+        // x-fade: nombre corto arriba y boton de fade debajo, para que quepa.
+        gfx_measurestr("x-fade",tw,th);
+        gfx_x=xpos+(w-tw)*.5;
+        gfx_y=ypos+2;
+        gfx_drawstr("x-fade");
+        sprintf(#fadetxt,"fade %.0fms",lasthalve);
+        gfx_measurestr(#fadetxt,tw,th);
+        fadesz_button.draw_topbar_button(xpos+(w-tw-4)*.5,ypos+21,#fadetxt);
+      ) : (
+        i == 21 ? strcpy(#genname, g_latchselmode ? "latch sel\nON" : "latch sel\nOFF") :
+        i == 22 ? strcpy(#genname, g_hdscope ? "half/dbl\nsel" : "half/dbl\nall") :
+        i == 23 ? strcpy(#genname, g_latchbar ? "latch\nbar" : "latch\nloop") :
+                  strcpy(#genname, mem_gen_names[i]);
+        gfx_measurestr(#genname,tw,th);
+        gfx_x=xpos+(w-tw)*.5;
+        gfx_y=ypos+4;
+        gfx_drawstr(#genname);
+      );
+    );
+
+    i += mem_gen_cfg;
+    draw_value_tweaker(-(xpos+w-gap), min(ypos+h-40-gap,gfx_h-24-40),  i, force_redraw, 0);
+
+    !(last_mouse_cap&1) && (mouse_cap&1) && mouse_in(xpos,ypos,w,h) ? (
+      i == cfgp_reset        ? strcat(#mainthread_todo, "r") :
+      i == cfgp_clearsel     ? strcat(#mainthread_todo, "c") :
+      i == cfgp_tog_latchsel ? toggle_latchsel() :
+      i == cfgp_tog_hdscope  ? toggle_hdscope() :
+      i == cfgp_tog_latchbar ? toggle_latchbar() :
+      i == cfgp_halve && hd_latch_activo() ? encolarHalfLatch() :
+      i == cfgp_double && hd_latch_activo() ? encolarDoubleLatch() :
+      i == cfgp_halve        ? (hd_algo_valido() ? strcat(#mainthread_todo, "h") : 0) :
+      i == cfgp_double       ? (hd_algo_valido() ? strcat(#mainthread_todo, "d") : 0) :
+      i == cfgp_double_norep ? strcat(#mainthread_todo, "D") :
+      i == cfgp_export       ? strcat(#mainthread_todo, "e") :
+      i == cfgp_xfade        ? strcat(#mainthread_todo, "x") :
+      i == cfgp_playall || i == cfgp_playsel || i == cfgp_recsel || i == cfgp_playstopsel ? g_inject_midinote = 1024 + i; // inject to support latch mode
+    );
+
+    t+=1;
+    xpos += w + gap;
+    (col+=1)>=rowsize ? (
+      xpos = ixpos;
+      ypos += h + gap;
+      col=0;
+    );
+  );
+);
+
+function draw_position(ypos) local(last_pos,last_len)
+(
+  last_w != gfx_w || last_h != gfx_h || last_pos != g_pos || last_len != g_length ? (
+    last_len = g_length;
+    last_pos = g_pos;
+    gfx_set(0.25,0.125,0.0);
+    gfx_rect(0,ypos,gfx_w,38);
+    gfx_set(0.125,0.25,0.5);
+    g_length > 0 ? gfx_rect(0,ypos,g_pos/g_length * gfx_w,38);
+    gfx_x=3;
+    gfx_y=ypos+2;
+    gfx_set(1,1,1);
+    gfx_printf("%d mS\n%.1f BPM",g_length/srate * 1000, 
+      cfgp_sync[] ? g_tempo_cur : last_len > 0 ? estbpm(last_len) : 0);
+  );
+);
+
+function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastlatchsel, lastlatchbar, lastclickcount, lastvclickoffs, lastoffs, lastsync, rec, end, delta, new_offs)
+(
+  need_ref == 0 ? (
+    need_ref = (lastlen != g_length || 
+                lastsync != cfgp_sync[] ||
+                lastoffs != g_offs ||
+                lastgate != cfgp_gate[] || 
+                lastlatch != g_latchmode ||
+                lastlatchsel != g_latchselmode ||
+                lastlatchbar != g_latchbar ||
+                lastclickcount != (cfgp_clickcnt[]|0) ||
+                lastvclickoffs != cfgp_vclick[]);
+  );
+
+  need_ref ? (
+    gfx_set(0,0,0.3);
+    gfx_rect(0,0,gfx_w,48);
+
+    gfx_x=66;
+
+    lastsync=cfgp_sync[];
+    projsync_button.draw_topbar_button(gfx_x+4,2,lastsync == 2 ? "sync: playback" : lastsync == 0 ? "sync: off" : "sync: project");
+
+    lastlen = g_length;
+    lastoffs = g_offs;
+    lastgate = cfgp_gate[];
+    lastvclickoffs = cfgp_vclick[];
+
+    lastsync==0 ? (
+      offs_button.draw_topbar_button(gfx_x+4,2, sprintf(#,"offs %.0f spls", g_offs));  
+      length_button.draw_topbar_button(gfx_x+4,2, sprintf(#,"%.0f spls", g_length));
+    );
+
+    lastclickcount = cfgp_clickcnt[]|0;
+
+    clickcnt_button.draw_topbar_button(gfx_x+4,2,
+      lastsync ?
+       lastclickcount==0 ? "length: measure" : sprintf(#,"length: %d",lastclickcount)
+       : sprintf(#,"click cnt: %d",lastclickcount)
+    );
+
+    lastclickcount>0||lastsync ? vclick_button.draw_topbar_button(gfx_x+4,2, lastvclickoffs>0 ? sprintf(#,"vclick: +%.1fmS",lastvclickoffs): "vclick: off");
+
+    lastsync == 0 ?  gate_button.draw_topbar_button(gfx_x+4,2,cfgp_gate[] < g_infthreshdb ? "gate: -inf dB" : sprintf(#,"gate: %.0fdB",lastgate));
+
+    // Segunda fila: latch clasico, latch selectivo y momento de ejecucion.
+    gfx_x=8;
+    lastlatch = g_latchmode;
+    latch_button.draw_topbar_button(gfx_x+4,26, lastlatch ? "latch all: on" : "latch all: off");
+    lastlatchsel = g_latchselmode;
+    latchsel_button.draw_topbar_button(gfx_x+4,26, lastlatchsel ? "latch sel: on" : "latch sel: off");
+    lastlatchbar = g_latchbar;
+    latchbar_button.draw_topbar_button(gfx_x+4,26, lastlatchbar ? "latch: bar" : "latch: loop");
+  );
+  
+  (mouse_cap&1) && !(mouse_cap&2) ? ( 
+    !(last_mouse_cap&1) ? (
+    
+      projsync_button.hit_topbar_button(mouse_x,mouse_y,-1) ? (
+        cfgp_sync[] = (cfgp_sync[]+1)%3;
+        g_slider_sync = cfgp_sync[];
+        sync_modo_cambiado();
+      ) : latch_button.hit_topbar_button(mouse_x,mouse_y,-1) ? (
+        toggle_latch_all();
+      ) : latchsel_button.hit_topbar_button(mouse_x,mouse_y,-1) ? (
+        toggle_latchsel();
+      ) : latchbar_button.hit_topbar_button(mouse_x,mouse_y,-1) ? (
+        toggle_latchbar();
+      ) : (
+        (lastsync==0 && (gate_button.hit_topbar_button(mouse_x,mouse_y,cfgp_gate)||
+                         length_button.hit_topbar_button(mouse_x,mouse_y,cfgp_length)||
+                         offs_button.hit_topbar_button(mouse_x,mouse_y,cfgp_offs))
+        ) ||
+        clickcnt_button.hit_topbar_button(mouse_x,mouse_y,cfgp_clickcnt)||
+        ((lastclickcount||lastsync)&&vclick_button.hit_topbar_button(mouse_x,mouse_y,cfgp_vclick))||
+        fadesz_button.hit_topbar_button(mouse_x,mouse_y,cfgp_fade);
+      );
+    ) : (cap_mode >= mem_gen_cfg && cap_mode < mem_gen_cfg+mem_gen_sz && (dy = mouse_y - cap_last_y)) ? (
+      cap_mode == cfgp_gate ? (
+        cap_mode[0] = min(max(cap_mode[0]-dy*.2,g_infthreshdb),-1);
+      ) : cap_mode == cfgp_fade ? (
+        cap_mode[0] = min(max(cap_mode[0]-dy*0.05,0),500);
+      ) : cap_mode == cfgp_length ? (
+        rec = rec_ref_ui();
+        rec >= 0 ? (
+          t = rec[st_len] - dy*((mouse_cap&8)?4:100);
+          t = max(min(t|0, g_maxlen - rec[st_offs]), 1);
+          t != rec[st_len] ? (
+            rec[st_len] = t;
+            rec[st_lpos] = -1;
+            rec[st_dirty] = max(rec[st_dirty], rec[st_offs] + t);
+            g_edgetrim_drawstate=1;
+            g_ui_ver += 1;
+          );
+        );
+      ) : cap_mode == cfgp_clickcnt ? (
+        g_slider_click_cnt = (cap_mode[0] = min(max(cap_mode[0]-dy*0.05,0),64))|0;
+      ) : cap_mode == cfgp_vclick ? (
+        cap_mode[0] = min(max(cap_mode[0]-dy*0.05,0),100);
+      ) : cap_mode == cfgp_offs ? (
+        t = (dy*((mouse_cap&8)?4:100))|0;
+        t ? (
+          rec = rec_ref_ui();
+          rec >= 0 ? (
+            end = rec[st_offs] + rec[st_len];
+            new_offs = min(max(rec[st_offs] - t, 0), end - 1);
+            delta = new_offs - rec[st_offs];
+            delta ? (
+              rec[st_org] += delta;
+              rec[st_offs] = new_offs;
+              rec[st_len] = end - new_offs;
+              rec[st_lpos] = -1;
+              rec[st_dirty] = max(rec[st_dirty], rec[st_offs] + rec[st_len]);
+              g_edgetrim_drawstate=1;
+              g_ui_ver += 1;
+            );
+          );
+        );
+      );
+      cap_last_y=mouse_y;
+    );
+  );
+
+  // animated logo (debe caber antes de gfx_x=66)
+  gfx_x=0;
+  gfx_y=3;
+  t=time_precise();
+  s="Super<?printf("%d",nch)?>";
+  i=0;
+  loop(strlen(s),
+    gfx_set(sin(t+i*0.2)*0.3+0.5, cos(t*.61+i*0.5)*.7+0.3, sin(t*2.1-i*0.6)*.3+0.7);
+    gfx_drawchar(str_getchar(s,i));
+    i+=1;
+  );
+);
+
+function get_vclick_pos(latms) local(tmp)
+(
+  tmp=cfgp_sync[];
+  tmp ? (
+    // En sync cada loop puede durar varios compases/tiempos: contar los
+    // tiempos (beats) que caben en el loop de referencia actual.
+    vclick_len = g_beat_samps > 0 ? max(floor(g_length / g_beat_samps + 0.5), 1) : 1;
+  ) : (
+    vclick_len = cfgp_clickcnt[]|0;
+  );
+  vclick_len >= 1 && g_length > 0 && (
+    tmp ? (
+      (tmp!=2 && g_active_mask) || (play_state&1);
+    ) : (
+      g_active_mask && hay_loops_curso()
+    );
+  ) ? (
+    tmp = g_pos - latms*srate*0.001;
+    tmp < 0 ? tmp += g_length;
+    (tmp >= 0) ? (
+      floor(g_pos * vclick_len / g_length)
+    ) : -1;
+  ) : -1;
+);
+
+function draw_vclick(pos,clen) 
+  global(gfx_w,gfx_h,gfx_x,gfx_y)
+  local(sw,sh,str)
+(
+  str=sprintf(#,"%d",1 + pos);
+
+  gfx_w > gfx_h * 2 ? (
+    gfx_setfont(2,"Arial",gfx_h);
+    gfx_measurestr(str,sw,sh);
+    gfx_x = (gfx_w-sw*.8) * pos / clen;
+    gfx_y = 0;
+  ) : gfx_w < gfx_h * .5 ? (
+    gfx_setfont(2,"Arial",gfx_w*.7);
+    gfx_measurestr(str,sw,sh);
+    gfx_y = (gfx_h-sh*.5) * pos / clen;
+    gfx_x = gfx_w*.5 - sw*.5;
+  ) : clen <= 4 ? (
+    gfx_setfont(2,"Arial",min(gfx_h,gfx_w)*.5);
+    gfx_measurestr(str,sw,sh);
+    gfx_x=gfx_w*.5 + ((pos&1)?sw*.3:-sw*1.3);
+    gfx_y=gfx_h*.5 + ((pos&2)?0:-sh);
+  ) : (
+    // Mas de 4 tiempos en ventana cuadrada: numero centrado para que la
+    // secuencia 1,2,3... se vea ordenada.
+    gfx_setfont(2,"Arial",min(gfx_h,gfx_w)*.5);
+    gfx_measurestr(str,sw,sh);
+    gfx_x=gfx_w*.5 - sw*.5;
+    gfx_y=gfx_h*.5 - sh*.5;
+  );
+  gfx_set(1);
+  gfx_drawstr(str);
+  gfx_setfont(1);
+);
+
+function draw_trim_waveform(xpos, ypos, w, h, chan, isend)
+  global(mem_stlist st_num st_dirty st_buf st_offs st_len srate)
+  local(rec buf len maxl linepos xpos2 w2 offs tlen)
+(
+  rec = mem_stlist + chan*st_num;
+  gfx_set(0.25);
+  gfx_rect(xpos,ypos,w,h);
+  
+  gfx_set(1);
+  len = (w * 0.0005 * srate)|0; // 0.5ms/pixel
+  xpos2 = xpos;
+  w2=w;
+  offs = rec[st_offs];
+  tlen = rec[st_len];
+
+  isend ? (
+    buf = offs + tlen - len*.8;
+  ) : (
+    buf = offs - len*.2;
+  );
+
+  buf < 0 ? (
+    xpos2 -= buf*w/len;
+    len += buf;
+    w2 -= xpos2-xpos;
+    buf = 0;
+  );
+  
+  tlen > 0 && rec[st_dirty] ? 
+    draw_waveform(xpos2,ypos+h*.5,w2,h*.25,rec[st_buf],buf,len,chan);
+    
+  gfx_set(0,.5,.7,.5);
+  xpos += (w*(isend?.8:.2))|0;
+  gfx_line(xpos,ypos,xpos,ypos+h);
+);
+
+!(gfx_ext_flags&2) ? (
+  gfx_clear=-1;
+  
+  vclick_pos = cfgp_vclick[]>0 ? get_vclick_pos(cfgp_vclick[]) : -1;
+  
+  last_vclick_pos != vclick_pos ? (
+    last_w=0;
+    last_vclick_pos=vclick_pos;
+  );
+  
+  last_w != gfx_w || last_h != gfx_h ? (
+    gfx_set(0.125);
+    gfx_rect(0,0,gfx_w,gfx_h);
+  );
+  
+  draw_topbar(last_w != gfx_w || last_h != gfx_h);
+  draw_position(48);
+  draw(0, 90);
+  
+  gfx_x=0;
+  gfx_y=gfx_h-24;
+  gfx_set(0);
+  gfx_rect(gfx_x,gfx_y,6*12,24);
+  gfx_set(.3);
+  g_peakvol < g_infthresh ? (
+    gfx_printf("-inf");
+  ) : (
+    gfx_printf("%.0fdB",log10(g_peakvol)*20);
+    g_peakvol *= 0.93;
+  );
+  
+  g_lastmsg>=0 && g_lastmsg_draw!=g_lastmsg ? (
+    g_lastmsg_t = format_note(#str,g_lastmsg);
+    gfx_x=gfx_w-g_lastmsg_w;
+    g_lastmsg_w = (strlen(#str) + (g_lastmsg_t?3:0)) * 12;
+    gfx_x = min(gfx_x, gfx_w-g_lastmsg_w);
+    gfx_y=gfx_h-24;
+    gfx_set(0);
+    gfx_rect(gfx_x,gfx_y,gfx_w-gfx_x,24);
+    gfx_set(.3);
+    gfx_x = gfx_w-g_lastmsg_w;
+    gfx_printf("%s%s",g_lastmsg_t==1?"CC ":g_lastmsg_t?"PC ":"",#str);
+    g_lastmsg_draw=g_lastmsg;
+  );
+  
+  last_w = gfx_w;
+  last_h = gfx_h;
+  last_mouse_cap = mouse_cap;
+  0 == (mouse_cap & 3) ? (
+    cap_mode > 0 ? (
+      sliderchange(-1);
+    );
+    cap_mode = 0;
+  );
+  
+  vclick_pos >= 0 ? draw_vclick(vclick_pos,vclick_len);
+  
+  cap_mode == cfgp_offs || cap_mode == cfgp_length ? (
+    g_edgetrim_drawstate>=0 ? (
+      draw_trim_waveform(0,66,gfx_w,gfx_h-66, max(g_chan_selected,0), cap_mode == cfgp_length);
+      g_edgetrim_drawstate=1;
+    );
+  ) : (
+    g_edgetrim_drawstate>0 ? (
+      last_w=-1;
+      g_edgetrim_drawstate=0;
+    );  
+  );
+); // !(gfx_ext_flags&2)
+
+
+function export()  local(rec, flag, tidx, idx, ster, l)
+(
+  rec = mem_stlist;
+  flag=1<<16; // go to end of project
+  flag|=2<<16; // use tempo from next parameter
+  tidx = idx = 0;
+  hay_loops() ? loop(g_nchan,
+    !(idx&1) || get_linked_rec(idx)<0 ? (
+      ster = get_linked_rec(idx);
+      rec[st_state] && rec[st_len] > 0 && !rec[st_first] ? (
+        l = rec[st_len];
+        export_buffer_to_project(rec[st_buf] + rec[st_offs], l, ster>=0 ? 2 : 1, srate, tidx, flag,
+          flag ? (cfgp_sync[] ? g_tempo_cur : estbpm(l)) : 0,
+          ster>=0 ? (ster[st_buf] + ster[st_offs]) - (rec[st_buf] + rec[st_offs]) : 0
+        );
+        flag=0; // only go to end/set tempo for first item
+      );
+      tidx += 1;
+    );
+    idx += 1;
+    rec+=st_num;
+  );
+);
+
+strlen(#mainthread_todo) > 0 ? (
+  mtc = str_getchar(#mainthread_todo,0);
+  strcpy_substr(#mainthread_todo,#mainthread_todo,1);
+
+  mtc == 'r' ? reset() :
+  mtc == 'c' ? clear_selected() :
+  mtc >= '0' && mtc <= '7' ? undo_track(mtc - '0') :
+  mtc == 'h' ? adjustsizes(0.5, 1, hd_only_idx()) :
+  mtc == 'd' ? adjustsizes(2, 1, hd_only_idx()) :
+  mtc == 'D' ? adjustsizes(2, 0, hd_only_idx()) :
+  mtc == 'e' ? export() :
+  mtc == 'x' ? adjustsizes(1, 0, hd_only_idx());
+);
