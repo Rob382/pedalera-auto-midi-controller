@@ -362,8 +362,8 @@ function process_rev(buf)
 );
 
 function process(s)
-  instance(fpos, fpos2, monvol, monmode, rec, peak_in, div, l_length, l_pos)
-  local(r,wrpos,buf,l_offs, sc)
+  instance(fpos, fpos2, monvol, monmode, rec, peak_in, div, l_length, l_pos, mon_out)
+  local(r,wrpos,buf,l_offs, sc, mon_in)
 (
   g_prevent_processing===0 ? (
     fpos = min(max(0,fpos+this.fpos_slope),1);
@@ -400,6 +400,7 @@ function process(s)
   this.need_zero > 0 ? this.process_need_zero(l_offs+wrpos,l_offs+l_pos);
   
   r = this.rev_state!==0 ? this.process_rev(buf)*sc : sc > 0.0001 ? buf[l_pos]*sc;
+  mon_out = 0;
   monmode === 0 ? (
     // no monitoring
     fpos > 0.0001 ? (
@@ -418,13 +419,23 @@ function process(s)
       this.dirty_top = max(this.dirty_top,wrpos + l_offs);
       wrpos == l_pos ? (
         buf[l_pos] += s*fpos;
-        r + s*max(fpos*sc, monvol);
+        mon_in = s*max(fpos*sc, monvol);
       ) : (
         buf[wrpos] += s*fpos;
-        r + s * monvol;
+        mon_in = s*monvol;
       );
     ) : (
-      r + s*monvol;
+      mon_in = s*monvol;
+    );
+    // Modo auto (azul): la salida de la pista lleva solo el loop; la senal
+    // monitoreada de la pista seleccionada va por la salida 9 (monitor), para
+    // que seleccionar una pista no duplique ni suba el volumen del loop.
+    // Modo siempre activo (amarillo): el monitoreo va en la propia pista.
+    monmode == 1 ? (
+      mon_out = mon_in;
+      r;
+    ) : (
+      r + mon_in;
     );
   );
 );
@@ -1267,7 +1278,7 @@ g_prevent_processing===0 ? (
   );
 );
 
-<? printf("spl%d",nch) ?> = g_chan_selected >= 0 ? spl(g_chan_selected);
+<? printf("spl%d",nch) ?> = <? loop(x=0;nch, printf("%sg_chan_selected == %d ? ch%d.mon_out", x ? " : " : "", x, x+1); x+=1;) ?> : 0;
 
 @gfx 630 620
 
