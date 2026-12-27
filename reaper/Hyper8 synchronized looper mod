@@ -1,4 +1,4 @@
-desc:Super8 FB TL - Super8 con feedback, largo por pista y latch por compas (basado en Super8 de Cockos)
+desc:Hyper8 synchronized looper mod
 
 // Copyright (C) 2015 and onward Cockos Inc
 // LICENSE: LGPL v2 or later - http://www.gnu.org/licenses/lgpl.html
@@ -35,6 +35,9 @@ desc:Super8 FB TL - Super8 con feedback, largo por pista y latch por compas (bas
 //     x-fade shortened loop command.
 //     If you intend to double (no repeat) back up, set to 0ms and accept the clicks.
 // - play all: play all channels that have content, or if all channels that have content are playing, stop
+// - play-reset selected: reinicia el origen de TODOS los loops al instante actual
+//   (todos quedan en posicion 0) y arranca/reinicia solo el loop seleccionado,
+//   sin toggle. Reancla el ciclo de latch bar y el vclick a ese nuevo punto.
 // - rec/play selected: cycle the selected channel (or channels, if linked) between stop/record/play/stop
 // - rec/overdub selected: send rec/overdub (note1) to the selected channel
 // - play/stop selected: send play/stop (note2) to the selected channel
@@ -59,9 +62,10 @@ desc:Super8 FB TL - Super8 con feedback, largo por pista y latch por compas (bas
 //   (useful for hand-shortages)
 // - latch: wait to run commands until next loop iteration
 // - latch sel (nuevo): modo de latch selectivo. Solo encola hasta el siguiente
-//   ciclo las acciones de transporte (rec/play/stop por pista, play all/stop all
-//   y half/double). La seleccion (sel), reverse y kill son inmediatos.
-//   La pista destino de rec/play/stop selected se resuelve al pulsar, no al latchear.
+//   ciclo las acciones de transporte (rec/play/stop por pista, play all/stop all,
+//   play-reset selected y half/double). La seleccion (sel), reverse, kill,
+//   clear selected y undo/redo son inmediatos. La pista destino de
+//   rec/play/stop/play-reset selected se resuelve al pulsar, no al latchear.
 
 <? nch < 1 ? nch = 8 ?>
 <? maxmem < 8 ? maxmem = 256 ?>
@@ -553,6 +557,58 @@ function play_or_stop_all() local(want_state rec)
   );
 );
 
+// Play-reset select (opcion B):
+// - Reinicia el origen/fase de TODOS los loops con contenido al instante
+//   actual (todos en posicion 0, aunque tengan largos distintos y sigan
+//   sincronizados).
+// - Deja en reproduccion solo el loop seleccionado (si ya estaba en play, lo
+//   reinicia; nunca hace stop).
+// - Reancla el ciclo de latch bar (bars: xN) y el vclick a este instante y
+//   marca que las vueltas de region/time selection no reinicien el conteo
+//   mientras dure esta referencia (se conserva hasta un seek/cambio de
+//   cursor o hasta otro play-reset).
+// - No toca la cola de latch pendiente.
+function play_reset_select(idx) local(lp,i,rec,linked,base)
+(
+  idx >= 0 && idx < g_nchan ? (
+    pista_loop_ok(idx) ? (
+      // Fase que corresponde al instante actual: con el transporte detenido
+      // en sync project la fase viva puede estar desfasada del cursor.
+      base = (cfgp_sync[] != 0 && !(play_state & 1)) ? (g_raw_phase + g_phase_off) : g_phase;
+      lp = mem_stlist;
+      i = 0;
+      loop(g_nchan,
+        lp[st_len] > 0 && !lp[st_first] ? (
+          lp[st_org] = base;
+          lp[st_lpos] = -1;
+        );
+        lp += st_num;
+        i += 1;
+      );
+      g_lpos_dirty = 1;
+      g_latch_seen = 0;
+
+      rec = mem_stlist + idx*st_num;
+      rec[st_state] != 1 ? setstate_for_rec(rec, 1);
+      linked = get_linked_rec(idx);
+      linked >= 0 && linked[st_state] != 1 ? setstate_for_rec(linked, 1);
+      g_chan_selected = idx;
+
+      cfgp_sync[] != 0 ? (
+        !(play_state & 1) ? g_phase = base;
+        g_bar_anchor = beat_position;
+        g_bar_phase_ref = g_bar_anchor + (g_beat_samps > 0 ? g_phase_off/g_beat_samps : 0);
+        g_bar_region_beats = 0;
+        g_bar_reset_lock = 1;
+        g_bar_last = -9999;
+        g_bar_pend = 0;
+        g_bar_wrap = 0;
+      );
+      g_ui_ver += 1;
+    );
+  );
+);
+
 function rev_stop() instance (rec)
 (
   atomic_set(this.rev_requested,0);
@@ -593,8 +649,19 @@ function onmsg(m1,m2,m3) instance(rec,note,note2,note3,note4)
 //   CC 101: 0 = parada vacia, 1 = parada con contenido, 2 = reproduciendo,
 //           3 = grabacion inicial en pista vacia (primera pasada),
 //           4 = overdub (pista con contenido)
-function chan_onmsg(m1,m2,m3)
+function chan_onmsg(m1,m2,m3) local(pr_idx)
 (
+  // Play-reset select: puede llegar como accion directa (nota cfgp_playreset
+  // o boton de UI) o con la pista ya resuelta por el latch, codificada como
+  // 1024 + base del registro de esa pista.
+  pr_idx = -1;
+  m2 >= 1024 + mem_stlist && m2 < 1024 + mem_stlist + g_nchan*st_num && ((m2 - 1024 - mem_stlist) % st_num) == 0 ? (
+    pr_idx = ((m2 - 1024 - mem_stlist) / st_num)|0;
+  ) : (m2 == cfgp_playreset[] || m2 == 1024+cfgp_playreset) ? (
+    pr_idx = g_chan_selected;
+  );
+  pr_idx >= 0 ? play_reset_select(pr_idx);
+
   (m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel) && g_chan_selected>=0 ? (
     m2 = 1024 + mem_stlist + g_chan_selected*st_num + st_note1 +
       (mem_stlist[g_chan_selected*st_num + st_state]?1:0);
@@ -636,7 +703,8 @@ function track_for_m2(m2) local(p,i,r)
   r < 0 ? (
     (m2 == cfgp_recsel[] || m2 == 1024+cfgp_recsel ||
      m2 == cfgp_playstopsel[] || m2 == 1024+cfgp_playstopsel ||
-     m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel) &&
+     m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel ||
+     m2 == cfgp_playreset[] || m2 == 1024+cfgp_playreset) &&
       g_chan_selected >= 0 && g_chan_selected < g_nchan ? (r = g_chan_selected);
   );
   r;
@@ -667,6 +735,12 @@ function resolver_latch(m2) local(p,r)
     g_chan_selected >= 0 ? (
       p = mem_stlist + g_chan_selected*st_num;
       r = 1024 + p + st_note1 + (p[st_state] ? 1 : 0);
+      g_resolver_idx = g_chan_selected;
+    ) : r = -1;
+  ) : (m2 == cfgp_playreset[] || m2 == 1024+cfgp_playreset) ? (
+    pista_loop_ok(g_chan_selected) ? (
+      p = mem_stlist + g_chan_selected*st_num;
+      r = 1024 + p;
       g_resolver_idx = g_chan_selected;
     ) : r = -1;
   );
@@ -911,6 +985,7 @@ function sync_modo_cambiado() local(p,i)
   g_bar_anchor = 0;
   g_bar_phase_ref = 0;
   g_bar_region_beats = 0;
+  g_bar_reset_lock = 0;
   g_bar_last = -9999;
   g_bar_pend = 0;
   g_bar_wrap = 0;
@@ -1178,6 +1253,8 @@ function reset() local(lp)
   g_undo_valid = 0;
   g_prevent_processing &= 0xe; // cancelar espera de gate
   g_gate_idx = -1;
+  g_bar_region_beats = 0;
+  g_bar_reset_lock = 0;
   #latch_todo = "";
   g_ui_ver += 1;
 );
@@ -1242,6 +1319,7 @@ function clear_selected() local(idx rec p i)
       );
       hay == 0 ? (
         g_active_mask = 0;
+        g_bar_reset_lock = 0;
         cfgp_sync[] == 0 ? g_phase = 0;
       );
       g_ui_ver += 1;
@@ -1318,6 +1396,7 @@ function undo_track(idx) local(rec lr desired cur wasrec blen bdirty bstate borg
     g_rec_empty_mask = g_rec_empty_mask & (-1 - (1<<idx));
     hay_loops() == 0 ? (
       g_active_mask = 0;
+      g_bar_reset_lock = 0;
       cfgp_sync[] == 0 ? g_phase = 0;
     );
     g_ui_ver += 1;
@@ -1423,7 +1502,7 @@ ext_noinit == 0 ? (
   g_undo_offs = 0;
   g_undo_state = 0;
   
-  mem_gen_sz=27;
+  mem_gen_sz=28;
   mem_gen_cfg = alloc(mem_gen_sz);
   memset(mem_gen_cfg,128,mem_gen_sz);
 
@@ -1454,16 +1533,19 @@ ext_noinit == 0 ? (
   (cfgp_latchbar = mem_gen_cfg + 24)[]=1;
   (cfgp_hdscope  = mem_gen_cfg + 25)[]=0;
   (cfgp_latchbars = mem_gen_cfg + 26)[]=1;
+  cfgp_playreset = mem_gen_cfg + 27;
 
   // Notas por defecto para la pedalera (canal MIDI 1), editables en la UI.
-  // Coinciden con las plantillas S8_1/S8_2 del firmware del Nano.
+  // Coinciden con lo que envia el firmware v4 del Nano en las plantillas
+  // S8_1/S8_2: SW4 corta=58, SW4 larga=63, SW5 corta=61, SW5 larga=59.
   cfgp_reset[] = 65;        // kill
-  cfgp_halve[] = 63;        // halve
+  cfgp_halve[] = 55;        // halve (nota libre MIDI/UI)
   cfgp_double[] = 62;       // double
   cfgp_playall[] = 64;      // play all
   cfgp_recsel[] = 60;       // rec/overdub selected
   cfgp_playstopsel[] = 61;  // play/stop selected
-  cfgp_clearsel[] = 59;     // clear selected (pulsacion larga SW5)
+  cfgp_clearsel[] = 63;     // clear selected (pulsacion larga SW4)
+  cfgp_playreset[] = 59;    // play-reset selected (pulsacion larga SW5)
   cfgp_tog_latchsel[] = 56; // activar/desactivar latch sel (al desactivar ejecuta lo pendiente)
   cfgp_tog_hdscope[] = 57;  // half/double/x-fade: todas / pista seleccionada
   cfgp_tog_latchbar[] = 58; // latch: siguiente compas / vuelta de cada pista
@@ -1485,8 +1567,9 @@ ext_noinit == 0 ? (
   mem_gen_names[21] = "latch sel";
   mem_gen_names[22] = "half/dbl\nall";
   mem_gen_names[23] = "latch\nbar";
-  
-  mem_gen_order = alloc(15);
+  mem_gen_names[27] = "play-rst\nsel";
+
+  mem_gen_order = alloc(16);
   mem_gen_order[0]=1;
   mem_gen_order[1]=2;
   mem_gen_order[2]=3;
@@ -1495,13 +1578,14 @@ ext_noinit == 0 ? (
   mem_gen_order[5]=15;
   mem_gen_order[6]=17;
   mem_gen_order[7]=18;
-  mem_gen_order[8]=20;
-  mem_gen_order[9]=7;
-  mem_gen_order[10]=0;
-  mem_gen_order[11]=21;
-  mem_gen_order[12]=22;
-  mem_gen_order[13]=23;
-  mem_gen_order[14]=-1; // end marker
+  mem_gen_order[8]=27;
+  mem_gen_order[9]=20;
+  mem_gen_order[10]=7;
+  mem_gen_order[11]=0;
+  mem_gen_order[12]=21;
+  mem_gen_order[13]=22;
+  mem_gen_order[14]=23;
+  mem_gen_order[15]=-1; // end marker
   
   mem_stlist = alloc(g_nchan * st_num);
 
@@ -1525,6 +1609,7 @@ ext_noinit == 0 ? (
   g_bar_anchor = 0; // beat donde arranca el ciclo de latch bar (region/time selection)
   g_bar_phase_ref = 0; // ancla llevada a la fase maestra (colores del vclick)
   g_bar_region_beats = 0; // largo (beats) de la region/time selection al repetirse (0 = desconocido)
+  g_bar_reset_lock = 0; // ancla fijada por play-reset: la vuelta de region no reinicia el ciclo
   g_bar_last = -9999;
   g_bar_pend = 0;
   g_bar_wrap = 0; // vuelta de region/time selection detectada en este bloque
@@ -1619,6 +1704,13 @@ function doconf() local(i,s) (
   );
 
   file_avail(0)>=0 ? ( // is reading config
+    // Config de versiones anteriores (sin play-reset): migrar el mapeo por
+    // defecto anterior (halve 63 / clear 59) al nuevo (halve 55, clear 63,
+    // play-reset 59). Los valores personalizados se respetan.
+    s < mem_gen_sz ? (
+      cfgp_halve[] == 63 ? cfgp_halve[] = 55;
+      cfgp_clearsel[] == 59 ? cfgp_clearsel[] = 63;
+    );
     updatechfromrec();
     g_slider_sync = cfgp_sync[];
     g_latchmode = cfgp_latch[];
@@ -1668,6 +1760,7 @@ g_syncmode ? (
       (g_bar_stop_moved || abs(g_raw_phase - g_bar_stop_raw) > 2) ? (
         g_bar_anchor = beat_position;
         g_bar_region_beats = 0;
+        g_bar_reset_lock = 0;
         g_bar_last = -9999;
         g_bar_pend = 0;
       );
@@ -1680,26 +1773,36 @@ g_syncmode ? (
       g_jump = g_expected_raw - g_raw_phase;
       (g_jump > 0 && jump_es_compas(g_jump)) ? (
         g_phase_off += g_jump;
-        // La vuelta de la region/time selection inicia un ciclo nuevo de
-        // latch bar: anclar la cuenta de compases ahi y marcar frontera.
-        g_bar_anchor = beat_position;
-        g_bar_region_beats = max(floor(g_jump / max(g_grid_u, 1) + 0.5), 1) * max(ts_num, 1);
-        g_bar_wrap = 1;
+        g_bar_reset_lock ? (
+          // Ancla fijada por play-reset: la vuelta de region desplaza el
+          // ancla hacia atras el largo de la region para conservar la
+          // continuidad de beat_position - g_bar_anchor y del vclick; no
+          // reinicia el conteo ni fuerza colores/frontera de region.
+          g_bar_anchor -= max(floor(g_jump / max(g_grid_u, 1) + 0.5), 1) * max(ts_num, 1);
+        ) : (
+          // La vuelta de la region/time selection inicia un ciclo nuevo de
+          // latch bar: anclar la cuenta de compases ahi y marcar frontera.
+          g_bar_anchor = beat_position;
+          g_bar_region_beats = max(floor(g_jump / max(g_grid_u, 1) + 0.5), 1) * max(ts_num, 1);
+          g_bar_wrap = 1;
+        );
       ) : (abs(g_raw_phase - g_expected_raw) > 1 ? (
         g_phase_off = 0;
         g_bar_anchor = beat_position;
         g_bar_region_beats = 0;
+        g_bar_reset_lock = 0;
         g_bar_last = -9999;
         g_bar_pend = 0;
       ));
     ) : (
       // Arranque de reproduccion: si el cursor no se movio (p. ej. sync
-      // playback reanudando) conservar el desplazamiento; si se movio, seguir
-      // la posicion nueva del transporte.
+      // playback reanudando) conservar el desplazamiento y el ancla de
+      // play-reset; si se movio, seguir la posicion nueva del transporte.
       abs(g_raw_phase - g_prev_raw) > 2 ? (
         g_phase_off = 0;
         g_bar_anchor = beat_position;
         g_bar_region_beats = 0;
+        g_bar_reset_lock = 0;
         g_bar_last = -9999;
         g_bar_pend = 0;
       );
@@ -1728,7 +1831,7 @@ g_syncmode ? (
     g_syncmode == 2 ? (
       // Sync playback detenido: congelar en la posicion del transporte. Si el
       // cursor se movio estando parado, reenganchar con la posicion nueva.
-      abs(g_raw_phase - (g_prev_raw + g_prev_samplesblock)) > 2 ? g_phase_off = 0;
+      abs(g_raw_phase - (g_prev_raw + g_prev_samplesblock)) > 2 ? (g_phase_off = 0; g_bar_reset_lock = 0;);
       g_phase = g_raw_phase + g_phase_off;
       g_prevent_processing |= 2;
       g_prev_playing = 1;
@@ -1758,6 +1861,7 @@ g_syncmode ? (
   g_bar_last = -9999;
   g_bar_pend = 0;
   g_bar_wrap = 0;
+  g_bar_reset_lock = 0;
   g_bar_was_playing = 0;
   g_bar_stop_moved = 0;
   g_phase_off = 0;
@@ -1780,6 +1884,7 @@ g_syncmode==0 || (!(play_state&1) && g_syncmode != 2) ? (
       g_bar_anchor = 0;
       g_bar_phase_ref = 0;
       g_bar_region_beats = 0;
+      g_bar_reset_lock = 0;
       g_bar_last = -9999;
       g_bar_pend = 0;
       g_bar_wrap = 0;
@@ -1848,7 +1953,8 @@ function esTransporteSel(m2) local(i p r)
   m2 == cfgp_recsel[] || m2 == 1024+cfgp_recsel ||
   m2 == cfgp_playstopsel[] || m2 == 1024+cfgp_playstopsel ||
   m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel ||
-  m2 == cfgp_playall[] || m2 == 1024+cfgp_playall ? (
+  m2 == cfgp_playall[] || m2 == 1024+cfgp_playall ||
+  m2 == cfgp_playreset[] || m2 == 1024+cfgp_playreset ? (
     r = 1;
   ) : m2 < 1024 ? (
     // Notas directas de rec/play por pista (note1/note2).
@@ -1896,6 +2002,11 @@ function resolver_latchsel(m2) local(p r i)
   ) : (m2 == cfgp_playsel[] || m2 == 1024+cfgp_playsel) ? (
     g_chan_selected >= 0 ? (
       r = 1024 + p + st_note1 + (p[st_state] ? 1 : 0);
+      g_resolver_idx = g_chan_selected;
+    );
+  ) : (m2 == cfgp_playreset[] || m2 == 1024+cfgp_playreset) ? (
+    pista_loop_ok(g_chan_selected) ? (
+      r = 1024 + p;
       g_resolver_idx = g_chan_selected;
     );
   ) : (m2 == cfgp_playall[] || m2 == 1024+cfgp_playall) ? (
@@ -2474,7 +2585,7 @@ function load_file(filename, channel) local(fh nch sr len rec rec2 buf buf2 v i 
 );
 
 function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
-  mx my mw t nrows lx ly wantr ty tw th rec2 wl gh
+  mx my mw t nrows lx ly wantr ty tw th rec2 wl gh bw
   now lasthalve lastlen lastoffs col xpos dropfile)
 (
   force_redraw = gfx_w != last_w || gfx_h != last_h ||
@@ -2653,14 +2764,17 @@ function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
   );
 
 
-  // Botones globales: 14 acciones en 7 columnas x 2 filas.
-  rowsize = 7;
+  // Botones globales: 15 acciones en 8 columnas x 2 filas. El boton
+  // latch bar/loop ocupa 2 columnas (el ultimo lugar de la 2a fila) para
+  // llenar el espacio y hacerlo mas visible; su color indica el modo.
+  rowsize = 8;
   col = 0;
-  w = (gfx_w - ixpos - gap*6) / 7;
+  w = (gfx_w - ixpos - gap*7) / 8;
   h = gh;
   t=0;
   ypos <= gfx_h - 24 - h ? while ((i=mem_gen_order[t])>=0)
   (
+    bw = i == 23 ? w*2 + gap : w;
     force_redraw ? (
       i == 1  ? gfx_set(0.0, 0.5, 0.6) :
       i == 2  ? gfx_set(0.0, 0.6, 0.5) :
@@ -2674,36 +2788,37 @@ function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
       i == 20 ? gfx_set(0.6, 0.3, 0.0) :
       i == 21 ? gfx_set(0.55, 0.35, 0.0) :
       i == 22 ? gfx_set(0.4, 0.3, 0.55) :
-      i == 23 ? gfx_set(0.25, 0.45, 0.45) :
+      i == 23 ? (g_latchbar ? gfx_set(0.55, 0.15, 0.45) : gfx_set(0.25, 0.45, 0.45)) :
+      i == 27 ? gfx_set(0.2, 0.45, 0.3) :
                 gfx_set(0.5, 0.0, 0.0);
 
-      draw_button(xpos,ypos,w,h,0);
+      draw_button(xpos,ypos,bw,h,0);
       gfx_set(1);
       i == 11 ? (
         // x-fade: nombre corto arriba y boton de fade debajo, para que quepa.
         gfx_measurestr("x-fade",tw,th);
-        gfx_x=xpos+(w-tw)*.5;
+        gfx_x=xpos+(bw-tw)*.5;
         gfx_y=ypos+2;
         gfx_drawstr("x-fade");
         sprintf(#fadetxt,"fade %.0fms",lasthalve);
         gfx_measurestr(#fadetxt,tw,th);
-        fadesz_button.draw_topbar_button(xpos+(w-tw-4)*.5,ypos+21,#fadetxt);
+        fadesz_button.draw_topbar_button(xpos+(bw-tw-4)*.5,ypos+21,#fadetxt);
       ) : (
         i == 21 ? strcpy(#genname, g_latchselmode ? "latch sel\nON" : "latch sel\nOFF") :
         i == 22 ? strcpy(#genname, g_hdscope ? "half/dbl\nsel" : "half/dbl\nall") :
         i == 23 ? strcpy(#genname, g_latchbar ? "latch\nbar" : "latch\nloop") :
                   strcpy(#genname, mem_gen_names[i]);
         gfx_measurestr(#genname,tw,th);
-        gfx_x=xpos+(w-tw)*.5;
+        gfx_x=xpos+(bw-tw)*.5;
         gfx_y=ypos+4;
         gfx_drawstr(#genname);
       );
     );
 
     i += mem_gen_cfg;
-    draw_value_tweaker(-(xpos+w-gap), min(ypos+h-40-gap,gfx_h-24-40),  i, force_redraw, 0);
+    draw_value_tweaker(-(xpos+bw-gap), min(ypos+h-40-gap,gfx_h-24-40),  i, force_redraw, 0);
 
-    !(last_mouse_cap&1) && (mouse_cap&1) && mouse_in(xpos,ypos,w,h) ? (
+    !(last_mouse_cap&1) && (mouse_cap&1) && mouse_in(xpos,ypos,bw,h) ? (
       i == cfgp_reset        ? strcat(#mainthread_todo, "r") :
       i == cfgp_clearsel     ? strcat(#mainthread_todo, "c") :
       i == cfgp_tog_latchsel ? toggle_latchsel() :
@@ -2716,12 +2831,12 @@ function draw(ixpos, ypos) local(i i2 w h gap rec mode force_redraw rowsize
       i == cfgp_double_norep ? strcat(#mainthread_todo, "D") :
       i == cfgp_export       ? strcat(#mainthread_todo, "e") :
       i == cfgp_xfade        ? strcat(#mainthread_todo, "x") :
-      i == cfgp_playall || i == cfgp_playsel || i == cfgp_recsel || i == cfgp_playstopsel ? g_inject_midinote = 1024 + i; // inject to support latch mode
+      i == cfgp_playall || i == cfgp_playsel || i == cfgp_recsel || i == cfgp_playstopsel || i == cfgp_playreset ? g_inject_midinote = 1024 + i; // inject to support latch mode
     );
 
     t+=1;
-    xpos += w + gap;
-    (col+=1)>=rowsize ? (
+    xpos += bw + gap;
+    (col += i == cfgp_tog_latchbar ? 2 : 1) >= rowsize ? (
       xpos = ixpos;
       ypos += h + gap;
       col=0;
@@ -2887,7 +3002,7 @@ function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastla
   gfx_x=0;
   gfx_y=3;
   t=time_precise();
-  s="Super<?printf("%d",nch)?>";
+  s="Hyper8";
   i=0;
   loop(strlen(s),
     gfx_set(sin(t+i*0.2)*0.3+0.5, cos(t*.61+i*0.5)*.7+0.3, sin(t*2.1-i*0.6)*.3+0.7);
@@ -2906,13 +3021,10 @@ function get_vclick_pos(latms) local(tmp)
   ) : (
     vclick_len = cfgp_clickcnt[]|0;
   );
-  vclick_len >= 1 && g_length > 0 && (
-    tmp ? (
-      (tmp!=2 && g_active_mask) || (play_state&1);
-    ) : (
-      g_active_mask && hay_loops_curso()
-    );
-  ) ? (
+  // Visible siempre que exista al menos un loop terminado (tambien en
+  // silencio: pistas paradas, transporte parado o esperando latch bar), para
+  // usarlo como referencia visual incluso sin metronomo en pantalla chica.
+  vclick_len >= 1 && g_length > 0 && hay_loops_curso() ? (
     tmp = g_pos - latms*srate*0.001;
     tmp < 0 ? tmp += g_length;
     (tmp >= 0) ? (
@@ -2937,10 +3049,11 @@ function draw_vclick(pos,clen)
   cfgp_sync[] != 0 && g_latchbar ? (
     beats = max(g_ts_num_cur * max(g_latchbars,1), 1);
     base = g_phase - g_pos;
-    bt = g_beat_samps > 0 ? floor(base / g_beat_samps + 0.5) : 0;
+    bt = g_beat_samps > 0 ? base / g_beat_samps : 0;
     bt += pos;
-    // Tiempo del vclick relativo al ancla del ciclo (inicio de la region o
-    // time selection) llevada a la fase maestra.
+    // Tiempo del vclick relativo al ancla del ciclo (inicio de la region,
+    // time selection o play-reset) llevada a la fase maestra. Un solo
+    // redondeo para no desviar el ciclo si el ancla cae a medio tiempo.
     bt = floor(bt - g_bar_phase_ref + 0.5);
     ciclo = ((bt % beats) + beats) % beats;
     ini = ciclo == 0;

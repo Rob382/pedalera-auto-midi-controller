@@ -18,7 +18,7 @@ Pendientes anotados para no olvidarlos (no urgentes salvo que se indique).
 ## Programar pulsaciones largas desde el menu de la pedalera
 - Poder configurar desde el menu MIDI del Nano la nota/accion de pulsacion larga de cada boton y plantilla.
 - Hoy la pedalera solo programa la nota corta; en S8 la nota larga se deriva con offsets fijos en el firmware.
-- En las plantillas S8, SW4 corta ya envia el toggle `latch bar`/`latch loop` (nota 58) desde el firmware v4; su larga sigue siendo `halve` (63). `double` (62) queda disponible por MIDI/UI pero ya no tiene boton en SW4.
+- En las plantillas S8, SW4 corta ya envia el toggle `latch bar`/`latch loop` (nota 58) y su larga envia 63 (`clear selected` en el JSFX); SW5 larga envia 59 (`play-reset selected`). `double` (62) y `halve` (55) quedan disponibles por MIDI/UI sin boton fisico.
 
 ## Multiplo de compases de latch bar por MIDI
 - El boton `bars: xN` de la UI ya permite cualquier entero de 1 a 16 compases por ciclo de latch bar (se ajusta arrastrando hacia arriba/abajo, como `length`); falta exponerlo por MIDI/CC o pulsacion larga para cambiarlo desde la pedalera.
