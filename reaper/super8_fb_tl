@@ -831,6 +831,7 @@ function ejecutar_latch_ahora() (
   volcar_todo_ahora();
   recalcular_pendientes();
   g_bar_pend = 0;
+  g_bar_wrap = 0;
 );
 
 function toggle_latch_all() (
@@ -885,6 +886,12 @@ function toggle_latchbar() (
   g_ui_ver += 1;
 );
 
+// Multiplo de compases para latch bar: todos los enteros de 1 a 16.
+// Se ajusta en la barra superior manteniendo pulsado "bars: xN" y
+// arrastrando hacia arriba/abajo (igual que length/click cnt). Al cambiarlo
+// se reinicia la deteccion de frontera para no disparar el latch por el
+// salto de floor((beat_position - g_bar_anchor)/(ts_num*N)).
+
 // Al cambiar el modo de sync se realinean los loops existentes al origen de
 // fase global (0): en sync quedan alineados al proyecto; en free siguen desde
 // la fase actual.
@@ -901,8 +908,15 @@ function sync_modo_cambiado() local(p,i)
     i += 1;
   );
   g_offs = 0;
+  g_bar_anchor = 0;
+  g_bar_phase_ref = 0;
+  g_bar_region_beats = 0;
   g_bar_last = -9999;
   g_bar_pend = 0;
+  g_bar_wrap = 0;
+  g_bar_was_playing = 0;
+  g_bar_stop_raw = 0;
+  g_bar_stop_moved = 0;
   g_phase_off = 0;
   g_prev_playing = 0;
   g_prev_samplesblock = 0;
@@ -1321,7 +1335,9 @@ function latchSelActivo() local(r)
     cfgp_sync[] == 0 ? (
       g_active_mask != 0 && hay_loops_curso() ? (r = 1);
     ) : (
-      (play_state & 1) && (g_latchbar || hay_loops_curso()) ? (r = 1);
+      // En sync se latchea tambien sin loops completos: la primera
+      // grabacion espera al siguiente compas igual que latch bar.
+      (play_state & 1) ? (r = 1);
     );
   );
   r;
@@ -1334,7 +1350,9 @@ function latchClassicActivo() local(r)
     cfgp_sync[] == 0 ? (
       g_active_mask != 0 && hay_loops_curso() ? (r = 1);
     ) : (
-      (play_state & 1) && (g_latchbar || hay_loops_curso()) ? (r = 1);
+      // En sync se latchea tambien sin loops completos: la primera
+      // grabacion espera al siguiente compas igual que latch bar.
+      (play_state & 1) ? (r = 1);
     );
   );
   r;
@@ -1405,7 +1423,7 @@ ext_noinit == 0 ? (
   g_undo_offs = 0;
   g_undo_state = 0;
   
-  mem_gen_sz=26;
+  mem_gen_sz=27;
   mem_gen_cfg = alloc(mem_gen_sz);
   memset(mem_gen_cfg,128,mem_gen_sz);
 
@@ -1435,6 +1453,7 @@ ext_noinit == 0 ? (
   cfgp_tog_latchbar = mem_gen_cfg + 23;
   (cfgp_latchbar = mem_gen_cfg + 24)[]=1;
   (cfgp_hdscope  = mem_gen_cfg + 25)[]=0;
+  (cfgp_latchbars = mem_gen_cfg + 26)[]=1;
 
   // Notas por defecto para la pedalera (canal MIDI 1), editables en la UI.
   // Coinciden con las plantillas S8_1/S8_2 del firmware del Nano.
@@ -1501,9 +1520,17 @@ ext_noinit == 0 ? (
   g_ui_ver = 0;
   g_ui_drawn_ver = -1;
   g_latchbar = 1;
+  g_latchbars = 1;
   g_hdscope = 0;
+  g_bar_anchor = 0; // beat donde arranca el ciclo de latch bar (region/time selection)
+  g_bar_phase_ref = 0; // ancla llevada a la fase maestra (colores del vclick)
+  g_bar_region_beats = 0; // largo (beats) de la region/time selection al repetirse (0 = desconocido)
   g_bar_last = -9999;
   g_bar_pend = 0;
+  g_bar_wrap = 0; // vuelta de region/time selection detectada en este bloque
+  g_bar_was_playing = 0; // el bloque anterior estaba reproduciendo?
+  g_bar_stop_raw = 0; // play_position cruda vista por ultima vez detenido
+  g_bar_stop_moved = 0; // el cursor se movio mientras estaba detenido?
   g_gate_idx = -1;
   g_firstrec = 0;
   g_recstart_gate=0;
@@ -1598,6 +1625,8 @@ function doconf() local(i,s) (
     g_latchselmode = cfgp_latchsel[];
     g_latchmode ? (cfgp_latchsel[] = g_latchselmode = 0);
     g_latchbar = cfgp_latchbar[] ? 1 : 0;
+    g_latchbars = max(min(floor(cfgp_latchbars[] + 0.5), 16), 1);
+    cfgp_latchbars[] = g_latchbars;
     g_hdscope = cfgp_hdscope[] ? 1 : 0;
     g_slider_click_cnt = cfgp_clickcnt[]|0;
     last_w=0;
@@ -1631,6 +1660,19 @@ g_syncmode ? (
   g_raw_phase = floor(play_position*srate + 0.5);
   (play_state&1) ? (
     g_inactive_blockcnt = 0;
+    // Arranque o reanudacion de reproduccion: si el cursor se movio mientras
+    // estaba detenido (o el transporte salto) el ciclo de latch bar arranca
+    // desde la posicion actual; si solo se reanudo en el mismo lugar se
+    // conserva el ancla (p. ej. pausa en medio de la pieza).
+    !g_bar_was_playing ? (
+      (g_bar_stop_moved || abs(g_raw_phase - g_bar_stop_raw) > 2) ? (
+        g_bar_anchor = beat_position;
+        g_bar_region_beats = 0;
+        g_bar_last = -9999;
+        g_bar_pend = 0;
+      );
+      g_bar_stop_moved = 0;
+    );
     g_prev_playing ? (
       // Repeticion de region (salto atras de compases enteros): la fase sigue
       // contando; cualquier otro salto (seek) reengancha con el transporte.
@@ -1638,26 +1680,50 @@ g_syncmode ? (
       g_jump = g_expected_raw - g_raw_phase;
       (g_jump > 0 && jump_es_compas(g_jump)) ? (
         g_phase_off += g_jump;
+        // La vuelta de la region/time selection inicia un ciclo nuevo de
+        // latch bar: anclar la cuenta de compases ahi y marcar frontera.
+        g_bar_anchor = beat_position;
+        g_bar_region_beats = max(floor(g_jump / max(g_grid_u, 1) + 0.5), 1) * max(ts_num, 1);
+        g_bar_wrap = 1;
       ) : (abs(g_raw_phase - g_expected_raw) > 1 ? (
         g_phase_off = 0;
+        g_bar_anchor = beat_position;
+        g_bar_region_beats = 0;
+        g_bar_last = -9999;
+        g_bar_pend = 0;
       ));
     ) : (
       // Arranque de reproduccion: si el cursor no se movio (p. ej. sync
       // playback reanudando) conservar el desplazamiento; si se movio, seguir
       // la posicion nueva del transporte.
-      abs(g_raw_phase - g_prev_raw) > 2 ? g_phase_off = 0;
+      abs(g_raw_phase - g_prev_raw) > 2 ? (
+        g_phase_off = 0;
+        g_bar_anchor = beat_position;
+        g_bar_region_beats = 0;
+        g_bar_last = -9999;
+        g_bar_pend = 0;
+      );
     );
     // Fase maestra (muestras, entera) tomada del transporte + repeticiones.
     g_phase = g_raw_phase + g_phase_off;
-    // Frontera de compas del proyecto (ts_num tiempos por compas).
+    // Frontera de ciclo latch bar: cada g_latchbars compases contados desde
+    // el inicio de la region/time selection (o desde donde arranco la
+    // reproduccion hasta la primera vuelta). La posicion del bloque tras la
+    // vuelta cae unas muestras despues del inicio real: si el ancla esta en
+    // un tiempo exacto se ajusta a la rejilla para no acumular ese desfase.
     ts_num > 0 && tempo > 0 ? (
-      g_bar_now = floor(beat_position / ts_num);
-      g_bar_pend = (g_bar_last != -9999 && g_bar_last != g_bar_now);
+      abs(g_bar_anchor - floor(g_bar_anchor + 0.5)) <= (max(samplesblock, g_prev_samplesblock) + 2)/max(g_beat_samps, 1) + 0.002 ?
+        g_bar_anchor = floor(g_bar_anchor + 0.5);
+      g_bar_now = floor((beat_position - g_bar_anchor) / (ts_num * max(g_latchbars, 1)));
+      g_bar_pend = (g_bar_wrap || (g_bar_last != -9999 && g_bar_last != g_bar_now));
+      g_bar_wrap = 0;
       g_bar_last = g_bar_now;
+      g_bar_phase_ref = g_bar_anchor + (g_beat_samps > 0 ? g_phase_off / g_beat_samps : 0);
     );
     g_prev_playing = 1;
     g_prev_raw = g_raw_phase;
     g_prev_samplesblock = samplesblock;
+    g_bar_was_playing = 1;
   ) : (
     g_syncmode == 2 ? (
       // Sync playback detenido: congelar en la posicion del transporte. Si el
@@ -1676,10 +1742,24 @@ g_syncmode ? (
     );
     g_bar_last = -9999;
     g_bar_pend = 0;
+    g_bar_wrap = 0;
+    // Seguimiento del cursor mientras el transporte esta detenido: si se
+    // mueve, la proxima reproduccion reancla el ciclo de compases.
+    g_bar_was_playing ? (
+      g_bar_stop_raw = g_raw_phase;
+      g_bar_stop_moved = 0;
+      g_bar_was_playing = 0;
+    ) : (
+      abs(g_raw_phase - g_bar_stop_raw) > 2 ? g_bar_stop_moved = 1;
+      g_bar_stop_raw = g_raw_phase;
+    );
   );
 ) : (
   g_bar_last = -9999;
   g_bar_pend = 0;
+  g_bar_wrap = 0;
+  g_bar_was_playing = 0;
+  g_bar_stop_moved = 0;
   g_phase_off = 0;
   g_prev_playing = 0;
   g_prev_samplesblock = 0;
@@ -1697,8 +1777,12 @@ g_syncmode==0 || (!(play_state&1) && g_syncmode != 2) ? (
     ) : (
       g_phase = 0;
       g_phase_off = 0;
+      g_bar_anchor = 0;
+      g_bar_phase_ref = 0;
+      g_bar_region_beats = 0;
       g_bar_last = -9999;
       g_bar_pend = 0;
+      g_bar_wrap = 0;
       g_tmp_lp = mem_stlist;
       loop(g_nchan,
         g_tmp_lp[st_len] > 0 && !g_tmp_lp[st_first] ? (
@@ -1930,9 +2014,16 @@ function generate_click()
       lq_lp += st_num;
       lq_i += 1;
     );
-    // Acciones globales o de pistas sin loop: cuando todas las pistas con
-    // loop han dado al menos una vuelta (o ya si no hay loops completos).
-    lq_glob = (lq_loops == 0) || ((g_latch_seen & lq_loops) == lq_loops);
+    // Acciones globales o de pistas sin loop completo:
+    // - sin ningun loop (primera grabacion): esperan a la frontera de
+    //   compas igual que latch bar, para cuantizar inicio y cierre.
+    // - con loops: esperan a que todas las pistas con loop hayan dado al
+    //   menos una vuelta completa.
+    lq_bar = g_bar_pend;
+    lq_loops == 0 ? (
+      g_bar_pend = 0;
+    );
+    lq_glob = (lq_loops == 0) ? lq_bar : ((g_latch_seen & lq_loops) == lq_loops);
     lq_glob && g_latchq_used > 0 ? (
       lq_proc = latchq_process_global();
       lq_proc > 0 ? (lq_did = 1);
@@ -2655,16 +2746,17 @@ function draw_position(ypos) local(last_pos,last_len)
   );
 );
 
-function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastlatchsel, lastlatchbar, lastclickcount, lastvclickoffs, lastoffs, lastsync, rec, end, delta, new_offs)
+function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastlatchsel, lastlatchbar, lastlatchbars, lastclickcount, lastvclickoffs, lastoffs, lastsync, rec, end, delta, new_offs)
 (
   need_ref == 0 ? (
-    need_ref = (lastlen != g_length || 
+    need_ref = (lastlen != g_length ||
                 lastsync != cfgp_sync[] ||
                 lastoffs != g_offs ||
-                lastgate != cfgp_gate[] || 
+                lastgate != cfgp_gate[] ||
                 lastlatch != g_latchmode ||
                 lastlatchsel != g_latchselmode ||
                 lastlatchbar != g_latchbar ||
+                lastlatchbars != g_latchbars ||
                 lastclickcount != (cfgp_clickcnt[]|0) ||
                 lastvclickoffs != cfgp_vclick[]);
   );
@@ -2708,6 +2800,8 @@ function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastla
     latchsel_button.draw_topbar_button(gfx_x+4,26, lastlatchsel ? "latch sel: on" : "latch sel: off");
     lastlatchbar = g_latchbar;
     latchbar_button.draw_topbar_button(gfx_x+4,26, lastlatchbar ? "latch: bar" : "latch: loop");
+    lastlatchbars = g_latchbars;
+    latchbars_button.draw_topbar_button(gfx_x+4,26, sprintf(#,"bars: x%d",lastlatchbars));
   );
   
   (mouse_cap&1) && !(mouse_cap&2) ? ( 
@@ -2723,6 +2817,8 @@ function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastla
         toggle_latchsel();
       ) : latchbar_button.hit_topbar_button(mouse_x,mouse_y,-1) ? (
         toggle_latchbar();
+      ) : latchbars_button.hit_topbar_button(mouse_x,mouse_y,cfgp_latchbars) ? (
+        1; // drag: el valor se ajusta manteniendo pulsado y arrastrando
       ) : (
         (lastsync==0 && (gate_button.hit_topbar_button(mouse_x,mouse_y,cfgp_gate)||
                          length_button.hit_topbar_button(mouse_x,mouse_y,cfgp_length)||
@@ -2752,6 +2848,15 @@ function draw_topbar(need_ref) local(s,i,t, lastlen, lastgate, lastlatch, lastla
         );
       ) : cap_mode == cfgp_clickcnt ? (
         g_slider_click_cnt = (cap_mode[0] = min(max(cap_mode[0]-dy*0.05,0),64))|0;
+      ) : cap_mode == cfgp_latchbars ? (
+        t = min(max(floor(cap_mode[0]-dy*0.05+0.5),1),16);
+        t != g_latchbars ? (
+          cap_mode[0] = t;
+          g_latchbars = t;
+          g_bar_last = -9999;
+          g_bar_pend = 0;
+          g_ui_ver += 1;
+        );
       ) : cap_mode == cfgp_vclick ? (
         cap_mode[0] = min(max(cap_mode[0]-dy*0.05,0),100);
       ) : cap_mode == cfgp_offs ? (
@@ -2816,11 +2921,42 @@ function get_vclick_pos(latms) local(tmp)
   ) : -1;
 );
 
-function draw_vclick(pos,clen) 
-  global(gfx_w,gfx_h,gfx_x,gfx_y)
-  local(sw,sh,str)
+function draw_vclick(pos,clen)
+  global(gfx_w,gfx_h,gfx_x,gfx_y,g_phase,g_pos,g_length,g_beat_samps,
+         g_ts_num_cur,g_latchbar,g_latchbars,cfgp_sync,g_bar_phase_ref,g_bar_region_beats)
+  local(sw,sh,str,ini,fin,beats,base,bt,ciclo,rpos)
 (
   str=sprintf(#,"%d",1 + pos);
+
+  // Colores del ciclo de latch: primero del ciclo en rojo, ultimo en
+  // amarillo. En sync con latch bar el ciclo son g_latchbars compases
+  // contados desde el inicio de la region/time selection (el numero anterior
+  // a la ejecucion queda amarillo y el primero tras ella rojo); en latch loop
+  // o sync off es la vuelta del loop actual.
+  ini = 0; fin = 0;
+  cfgp_sync[] != 0 && g_latchbar ? (
+    beats = max(g_ts_num_cur * max(g_latchbars,1), 1);
+    base = g_phase - g_pos;
+    bt = g_beat_samps > 0 ? floor(base / g_beat_samps + 0.5) : 0;
+    bt += pos;
+    // Tiempo del vclick relativo al ancla del ciclo (inicio de la region o
+    // time selection) llevada a la fase maestra.
+    bt = floor(bt - g_bar_phase_ref + 0.5);
+    ciclo = ((bt % beats) + beats) % beats;
+    ini = ciclo == 0;
+    fin = ciclo == beats - 1;
+    // Si el largo de la region/time selection no es multiplo de bars, la
+    // vuelta tambien ejecuta el latch: el numero previo va amarillo y el
+    // primero de la vuelta rojo.
+    g_bar_region_beats > 0 ? (
+      rpos = ((bt % g_bar_region_beats) + g_bar_region_beats) % g_bar_region_beats;
+      rpos == 0 ? ini = 1;
+      (((rpos + 1) % g_bar_region_beats) == 0) ? fin = 1;
+    );
+  ) : (
+    ini = pos == 0;
+    fin = pos == clen - 1;
+  );
 
   gfx_w > gfx_h * 2 ? (
     gfx_setfont(2,"Arial",gfx_h);
@@ -2845,7 +2981,7 @@ function draw_vclick(pos,clen)
     gfx_x=gfx_w*.5 - sw*.5;
     gfx_y=gfx_h*.5 - sh*.5;
   );
-  gfx_set(1);
+  ini ? gfx_set(1,0.15,0.15) : fin ? gfx_set(1,0.85,0) : gfx_set(1);
   gfx_drawstr(str);
   gfx_setfont(1);
 );
@@ -2935,6 +3071,7 @@ function draw_trim_waveform(xpos, ypos, w, h, chan, isend)
   last_h = gfx_h;
   last_mouse_cap = mouse_cap;
   0 == (mouse_cap & 3) ? (
+    cap_mode == cfgp_latchbars ? cap_mode[0] = g_latchbars; // redondear al soltar
     cap_mode > 0 ? (
       sliderchange(-1);
     );

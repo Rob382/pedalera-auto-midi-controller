@@ -19,7 +19,7 @@ bool esPlantillaS8() {
 // La nota corta se envia al soltar antes del umbral; la larga se envia al
 // alcanzar el umbral y su Note Off al soltar.
 //   SW2, SW3, SW6, SW7 (sel de cada loop): corta = sel, larga = corta + 8 (undo de esa pista).
-//   SW4: corta = double, larga = corta + 1 (halve).
+//   SW4: corta = 58 (toggle latch bar/loop), larga = 63 (halve).
 //   SW5: corta = play/stop selected, larga = corta - 2 (clear selected).
 //   SW8: corta = play all, larga = corta + 1 (kill).
 static const unsigned long S8_LONG_PRESS_MS = 600;
@@ -36,7 +36,8 @@ bool esBotonDualS8(int i) {
 
 // Nota larga segun el boton; 255 si no aplica o se saldria del rango MIDI.
 byte notaPulsacionLargaS8(int i, byte nota) {
-  if (i == 3 || i == 7) return (nota < 127) ? nota + 1 : 255; // SW4 halve, SW8 kill
+  if (i == 3) return 63;                                      // SW4 halve
+  if (i == 7) return (nota < 127) ? nota + 1 : 255;           // SW8 kill
   if (i == 4) return (nota >= 2) ? nota - 2 : 255;            // SW5 clear selected
   return (nota <= 119) ? nota + 8 : 255;                      // sel: undo de esa pista
 }

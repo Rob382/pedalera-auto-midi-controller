@@ -32,7 +32,7 @@ const uint16_t EEPROM_LAYOUT_MAGIC2_ADDR = 1001;
 const uint16_t EEPROM_LAYOUT_VERSION_ADDR = 1002;
 const uint8_t EEPROM_LAYOUT_MAGIC1 = 0x50; // 'P'
 const uint8_t EEPROM_LAYOUT_MAGIC2 = 0x4D; // 'M'
-const uint8_t EEPROM_LAYOUT_VERSION = 3;
+const uint8_t EEPROM_LAYOUT_VERSION = 4;
 const uint16_t EEPROM_OLD_NOTES_START = 621;
 const uint16_t EEPROM_OLD_COMMANDS_START = 685;
 
@@ -398,7 +398,7 @@ const uint8_t letter_Dash[] = {SEG_G,};                                        /
 //        Serial.print("resta resultado = ");
 //        Serial.println(restaresultado);
 void setup() {
-  eepromInit();       // migra el mapa v1/v2 al mapa v3 si hace falta
+  eepromInit();       // migra el mapa v1/v2/v3 al mapa v4 si hace falta
   loadMidiConfig();   // carga note[][] y command[][] desde el mapa actual
   MIDI.begin(MIDI_CHANNEL_OFF);
   Serial.begin(115200);

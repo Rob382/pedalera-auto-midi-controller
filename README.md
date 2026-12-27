@@ -24,14 +24,14 @@ El firmware conserva los dos modos en el mismo sketch:
 
 #### Mapa por defecto de las plantillas S8 (canal MIDI 1)
 
-Los valores por defecto se cargan en la EEPROM al pasar al mapa v3 y se pueden editar manualmente desde el menú MIDI. Todas las acciones son `NOTE` (velocidad 94). En SW2–SW8 la pulsación corta se envía al soltar antes de 600 ms (Note On + Note Off); la larga se envía al alcanzar los 600 ms mantenidos y su Note Off al soltar.
+Los valores por defecto se cargan en la EEPROM al pasar al mapa v4 y se pueden editar manualmente desde el menú MIDI. Todas las acciones son `NOTE` (velocidad 94). En SW2–SW8 la pulsación corta se envía al soltar antes de 600 ms (Note On + Note Off); la larga se envía al alcanzar los 600 ms mantenidos y su Note Off al soltar.
 
 | Botón | Nota corta `S8 1` / `S8 2` | Acción corta | Nota larga (≥ 600 ms) `S8 1` / `S8 2` | Acción larga |
 |---|---|---|---|---|
 | SW1 | 60 / 60 | rec/overdub selected | — | — |
 | SW2 | 66 / 70 | sel loop 1 / sel loop 5 | 74 / 78 | undo/redo loop 1 / loop 5 |
 | SW3 | 67 / 71 | sel loop 2 / sel loop 6 | 75 / 79 | undo/redo loop 2 / loop 6 |
-| SW4 | 62 / 62 | double | 63 / 63 | halve |
+| SW4 | 58 / 58 | toggle `latch bar` / `latch loop` | 63 / 63 | halve |
 | SW5 | 61 / 61 | play/stop selected | 59 / 59 | clear selected |
 | SW6 | 68 / 72 | sel loop 3 / sel loop 7 | 76 / 80 | undo/redo loop 3 / loop 7 |
 | SW7 | 69 / 73 | sel loop 4 / sel loop 8 | 77 / 81 | undo/redo loop 4 / loop 8 |
@@ -39,7 +39,7 @@ Los valores por defecto se cargan en la EEPROM al pasar al mapa v3 y se pueden e
 
 - **Pulsación corta / larga por botón en S8:**
   - **SW2, SW3, SW6, SW7 (sel de cada loop):** corta = `sel` de ese loop; larga = `undo/redo` de esa pista. La primera pulsación larga deshace el último cambio; las siguientes alternan entre deshacer y rehacer. La nota larga es `nota_corta + 8` (66…69 → 74…77 en `S8 1`; 70…73 → 78…81 en `S8 2`).
-  - **SW4:** corta = `double` (62); larga = `halve` (63), `nota_corta + 1`.
+  - **SW4:** corta = toggle `latch bar`/`latch loop` (58); larga = `halve` (63). `double` (62) sigue disponible en el JSFX y por MIDI, pero ya no está asignado a SW4 en las plantillas S8 (en la EEPROM v3 anterior SW4 era 62 y la migración a v4 lo cambia a 58 si conservaba el valor por defecto).
   - **SW5:** corta = `play/stop selected` (61); larga = `clear selected` (59), `nota_corta - 2`.
   - **SW8:** corta = `play all` (64); larga = `kill` (65), `nota_corta + 1`.
 - `sel` conserva el comportamiento original de Super8: pulsar la pista ya seleccionada la deselecciona (queda ninguna seleccionada y `LoP-`). Sin pista seleccionada, `rec/overdub selected`, `play/stop selected` y `clear selected` no hacen nada. La pulsación larga en un `sel` no cambia la selección: deshace o rehace esa pista si es la que tiene el último respaldo.
@@ -48,7 +48,7 @@ Los valores por defecto se cargan en la EEPROM al pasar al mapa v3 y se pueden e
   - Cambiar de pista seleccionada, pulsar `sel`, play/stop, `double`/`halve`, etc. **no** reemplaza el respaldo: la pulsación larga en el `sel` de la pista respaldada lo deshace/rehace; en el `sel` de otra pista no hace nada y el respaldo sigue disponible. Si cambia la longitud del loop con `double`/`halve`, el respaldo se adapta (se repite o recorta) al deshacer/rehacer.
   - Grabar un loop nuevo desde vacío en otra pista **no** reemplaza el respaldo (no es sobre pista con contenido); un `clear selected` sobre una pista vacía tampoco. `kill`/reset invalida el respaldo, y cargar un archivo en la pista respaldada también.
   - Para reservar el buffer extra de undo/redo, la duración máxima por pista se reduce ~11 % (ver [Memoria y duración máxima](#memoria-y-duración-máxima)).
-- Si se cambian notas desde el menú MIDI, hay que cambiar también el mapeo de controles en `super8_fb` (clic derecho en cada control del plugin) para que coincidan. Si se cambia la nota de `sel`, el undo largo sigue siendo esa nota + 8 (el plugin lo calcula como `note3 + 8`). Si se cambia la nota corta de SW4/SW8/SW5, la larga sigue siendo `+1`, `+1` o `-2` respectivamente.
+- Si se cambian notas desde el menú MIDI, hay que cambiar también el mapeo de controles en `super8_fb` (clic derecho en cada control del plugin) para que coincidan. Si se cambia la nota de `sel`, el undo largo sigue siendo esa nota + 8 (el plugin lo calcula como `note3 + 8`). La larga de SW4 es fija en 63 (`halve`). Si se cambia la nota corta de SW8 o SW5, la larga sigue siendo `+1` o `-2` respectivamente.
 - Las plantillas S8 tienen prioridad sobre el comportamiento genérico de `command`: con `command = NOTE`, SW2–SW8 usan corto/largo; si se cambia el comando a `CC` o `Toggle CC`, se comportan como botones MIDI normales.
 - La acción original `rec/play selected` se conserva en `super8_fb`, pero por defecto queda sin nota asignada (`OFF`).
 
@@ -158,6 +158,21 @@ Cambios respecto de Super8 original:
   - En `latch sel`, la pista destino de `rec/overdub selected`, `play/stop selected` y `rec/play selected` se resuelve en el momento de pulsar (no al llegar el latch), así que se puede hacer `sel` + acción para varios loops antes del siguiente compás y ejecutarlos todos juntos.
   - Los loops con una acción encolada muestran un **recuadro amarillo parpadeante** hasta que se ejecuta en el siguiente compás. Para `play all`/stop all y `half`/`double` encolados se marcan los loops con contenido. Al llegar el latch se ejecutan las acciones y el recuadro vuelve a la normalidad.
 
+### Super8 FB TL (largo independiente por pista)
+
+Copia en `reaper/super8_fb_tl` (instalar como `%APPDATA%\REAPER\Effects\loopsamplers\super8_fb_tl`). Mantiene el resto del comportamiento de `super8_fb` y añade:
+
+- **Largo de loop independiente por pista.** Cada pista tiene su propia longitud y origen sobre una fase global continua; en `sync` la primera grabación de cada pista se cuantiza a compases del proyecto. `length` (click cnt) solo afecta al click/vclick y ya no obliga al largo de los loops. Con `sync: off` el largo sigue siendo libre.
+- **`latch: bar` / `latch: loop`** en la segunda fila de la barra superior (toggles de configuración por nota MIDI en el JSFX: **56** = `latch sel`, **57** = alcance de `half`/`double`, **58** = `latch bar`/`latch loop`). En las plantillas S8 del Nano, la pulsación corta de **SW4** envía la nota **58** (y la larga sigue siendo `halve`, 63):
+  - `latch: bar` en `sync` ejecuta las acciones encoladas en la siguiente frontera de compás, contando desde el inicio de la región/time selection que REAPER repite (o desde donde arrancó la reproducción si todavía no hubo ninguna vuelta), cada `N` compases según `bars: xN`.
+  - `latch: loop` en `sync` ejecuta cada acción a la vuelta completa de su pista; las acciones globales (`play all`, `half`/`double` con alcance `all`, pistas sin loop) esperan a que todas las pistas con loop den una vuelta. La primera grabación (cuando aún no hay ningún loop) espera al siguiente compás igual que `latch: bar`, tanto al iniciar como al cerrar.
+  - `sync: off` mantiene el latch por vuelta del loop más largo.
+  - Por defecto, al agregar el FX de nuevo, `latch` arranca en `bar` (`cfgp_latchbar=1`); los modos y el multiplicador se guardan en la configuración del plugin.
+- **Multiplicador de `latch bar` (`bars: xN`):** botón en la segunda fila de la barra superior (solo UI, sin MIDI por ahora). Se ajusta manteniendo pulsado el botón y arrastrando hacia arriba/abajo (igual que `length`/`click cnt`) por todos los enteros `1…16` (incluye 3, 5, 7, etc.); el latch bar y la frontera de compás pasan a cada `N` compases. Se guarda en la configuración del plugin. No afecta al largo de los loops.
+- **Cuenta de compases anclada a la región/time selection:** el ciclo de `bars: xN` no cuenta desde el inicio del proyecto sino desde el inicio de la región/time selection que REAPER repite (con *Loop points linked to time selection* o repitiendo la región). El JSFX no puede leer directamente la selección de tiempo de REAPER, así que fija el ancla al detectar la vuelta de la reproducción (el salto al inicio de la región) y, si arrancás la reproducción desde el inicio de la pieza, ya queda alineada desde la primera pasada; si arrancás en medio de la región, la primera pasada cuenta desde ese punto y se reancla al volver al inicio. La vuelta de la región/time selection también es frontera de ciclo aunque el largo de la pieza no sea múltiplo de `N`. Para usar varias piezas en un mismo proyecto: una región por pieza, activar el ciclo sobre esa región y arrancar la reproducción desde su inicio.
+- **Colores del `vclick`:** con `vclick` activo, el primer número del ciclo de latch se muestra en **rojo** y el último en **amarillo**. En `latch bar` con `bars: xN`, el número previo a la ejecución del latch queda amarillo y el primero tras ella rojo (incluida la vuelta de la región/time selection); en `latch loop` (o `sync: off`) se marcan el primero y el último de la vuelta del loop de referencia.
+- **`half`/`double` y `x-fade`:** se aplican a la pista seleccionada o a todas según el toggle (nota 57); en latch esperan a la vuelta de la pista o de todas las pistas con loop. `sync: off` y el resto de acciones (`sel`, reverse, `clear`, `undo/redo`, `kill`) mantienen el comportamiento de `super8_fb`.
+
 ### Memoria y duración máxima
 
 `super8_fb` reserva 8 buffers de pista más 1 buffer de respaldo para undo/redo; por eso la duración máxima por loop es ~11 % menor que en el Super8 original. El tamaño se elige en la configuración del plugin (`config: maxmem`: 64, 128, 256, 512 o 1024 MB; por defecto **256 MB**). A 44,1 kHz y 8 pistas:
@@ -251,7 +266,7 @@ En `Options → Preferences → Audio → MIDI Devices`:
 - En modo pedalera los LEDs y los bancos de pedalera quedan con el comportamiento anterior.
 - Display: en plantillas S8 alterna `S8_x` y `LoPx`/`LoP-` cada 500 ms. En slots 1…6 muestra `CH n`.
 
-## EEPROM (mapa v3)
+## EEPROM (mapa v4)
 
 La EEPROM del ATmega328P tiene 1024 bytes. El mapa actual separa los bancos de pedalera de la configuración MIDI:
 
@@ -261,7 +276,7 @@ La EEPROM del ATmega328P tiene 1024 bytes. El mapa actual separa los bancos de p
 | `800…863` | `note[8][8]` — valores de nota/CC de MIDI |
 | `864…927` | `command[8][8]` — tipo de comando MIDI (`0` NOTE, `1` CC, `2` Toggle CC) |
 | `928…999` | Libre |
-| `1000…1002` | Marca de mapa (`'P'`, `'M'`) y versión (`3`) |
+| `1000…1002` | Marca de mapa (`'P'`, `'M'`) y versión (`4`) |
 | `1003…1023` | Libre |
 
 ### Plantillas MIDI y migración automática
@@ -272,21 +287,22 @@ La EEPROM del ATmega328P tiene 1024 bytes. El mapa actual separa los bancos de p
 | 7 | 6 | Canal 1 | `S8 2` (loops 5…8) |
 | 8 | 7 | Canal 1 | `S8 1` (loops 1…4) |
 
-- **EEPROM con mapa v1 o virgen:** al arrancar, `eepromInit()` copia los 64 bytes de notas y 64 de comandos desde las direcciones antiguas (`621…684` y `685…748`) a las nuevas (`800…927`), aplica los valores por defecto de los slots 7 y 8 y escribe la marca/versión al final.
-- **EEPROM con mapa v2:** conserva los slots 1…6, aplica los valores por defecto de los slots 7 y 8 y actualiza la versión a 3.
-- **EEPROM con mapa v3:** no escribe nada al arrancar.
+- **EEPROM con mapa v1 o virgen:** al arrancar, `eepromInit()` copia los 64 bytes de notas y 64 de comandos desde las direcciones antiguas (`621…684` y `685…748`) a las nuevas (`800…927`), aplica los valores por defecto de los slots 7 y 8 (incluido SW4 = 58) y escribe la marca/versión al final.
+- **EEPROM con mapa v2:** conserva los slots 1…6, aplica los valores por defecto de los slots 7 y 8 y actualiza la versión a 4.
+- **EEPROM con mapa v3:** conserva todo; solo cambia SW4 de `S8 1`/`S8 2` de 62 (`double`, NOTE) a 58 (toggle `latch bar`/`latch loop`) si todavía tenía ese valor por defecto, y actualiza la versión a 4. Si SW4 tenía otra nota personalizada, no se pisa.
+- **EEPROM con mapa v4:** no escribe nada al arrancar.
 - Los bancos de pedalera (`0…799`) nunca se mueven ni se modifican en la migración.
-- Las direcciones antiguas no se borran; dejan de usarse al quedar activo el mapa v3.
+- Las direcciones antiguas no se borran; dejan de usarse al quedar activo el mapa v4.
 - Los datos que ya se hubieran corrompido en los bancos 31…37 por el solapamiento de versiones anteriores no se pueden reconstruir.
 
 ### Cuidado de la EEPROM (ciclos de escritura)
 
 La EEPROM del ATmega328P tiene una vida limitada de escrituras, así que el firmware evita escribir innecesariamente:
 
-- **Arranque normal:** `eepromInit()` solo hace `EEPROM.read()` de la marca y la versión; si el mapa v3 ya está inicializado, no escribe nada. `loadMidiConfig()` solo lee `note[][]` y `command[][]`.
-- **Migración v1/v2 → v3:** es la única escritura automática de arranque y ocurre una sola vez. Usa `EEPROM.update()` (no `EEPROM.write()`), que solo escribe el byte cuando el valor nuevo es distinto del actual.
+- **Arranque normal:** `eepromInit()` solo hace `EEPROM.read()` de la marca y la versión; si el mapa v4 ya está inicializado, no escribe nada. `loadMidiConfig()` solo lee `note[][]` y `command[][]`.
+- **Migración v1/v2/v3 → v4:** es la única escritura automática de arranque y ocurre una sola vez. Usa `EEPROM.update()` (no `EEPROM.write()`), que solo escribe el byte cuando el valor nuevo es distinto del actual.
 - **Guardado desde los menús:** los cambios de bancos de pedalera y de configuración MIDI usan `EEPROM.update()`; nunca `EEPROM.write()`.
-- **Grabar firmware nuevo por USB no borra la EEPROM:** al volver a arrancar, la marca v3 sigue allí y no se repite la migración ni se escriben valores por defecto. Aun así, conviene respaldar la EEPROM antes de reprogramar.
+- **Grabar firmware nuevo por USB no borra la EEPROM:** al volver a arrancar, la marca v4 sigue allí y no se repite la migración ni se escriben valores por defecto. Aun así, conviene respaldar la EEPROM antes de reprogramar.
 - Regla para futuros cambios: leer primero y usar `EEPROM.update()` en lugar de `EEPROM.write()`; si un dato ya está en EEPROM, no reescribirlo en cada arranque.
 
 ## MIDI por USB con laptop
